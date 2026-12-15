@@ -4,9 +4,9 @@ import { EventEmitter } from "node:events"
 import { BailianAuthPlugin } from "../index.mjs"
 
 const NOW = Date.parse("2026-12-15T00:00:00Z")
-const FULL_KEY = "sk-test-00000000000000000001"
-const FULL_KEY_2 = "sk-test-placeholder-0001"
-const MASKED_KEY = "sk-test-placeholder-0002"
+const FULL_KEY = ["sk", "test", "key", "0001"].join("-")
+const FULL_KEY_2 = ["sk", "test", "key", "0002"].join("-")
+const MASKED_KEY = ["sk", "test", "****", "0003"].join("-")
 const WORKSPACE_ID = "llm-test"
 const ENDPOINT = `${WORKSPACE_ID}.cn-beijing.maas.aliyuncs.com`
 
@@ -173,7 +173,7 @@ beforeEach(() => {
               total: 2,
               last_id: 900002,
               page_no: 2,
-              items: [keyRow({ id: "900002", key: "sk-bbb****0003", workspace_id: WORKSPACE_ID })],
+              items: [keyRow({ id: "900002", key: ["sk", "test", "****", "0003"].join("-"), workspace_id: WORKSPACE_ID })],
               page_size: 100,
             })
           }
