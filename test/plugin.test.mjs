@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { beforeEach, test } from "node:test"
 import { EventEmitter } from "node:events"
-import { BailianAuthPlugin } from "../index.mjs"
+import path from "node:path"
+import { BailianAuthPlugin, _internal } from "../index.mjs"
 
 const NOW = Date.parse("2026-12-15T00:00:00Z")
 const FULL_KEY = ["sk", "test", "key", "0001"].join("-")
@@ -508,4 +509,51 @@ test("deduplicates accounts by uid, keyId, then key", async () => {
   )
   assert.equal(auth.same({ type: "api", key: "same" }, { type: "api", key: "same" }), true)
   assert.equal(auth.same({ type: "api", key: "a" }, { type: "api", key: "b" }), false)
+})
+
+test("installs the CLI under the user's home, not the global npm prefix", () => {
+  const dir = _internal.cliInstallDir("/home/tester")
+  assert.equal(dir, path.join("/home/tester", ".magpie", "bailian-cli"))
+  const candidates = _internal.installCandidates(dir)
+  assert.equal(candidates[0].local, true)
+  assert.deepEqual(candidates[0].args.slice(0, 2), ["install", "--prefix"])
+  assert.equal(candidates[0].args[2], dir)
+  assert.ok(candidates.some((item) => item.args.includes("-g") && !item.local))
+})
+
+test("keeps the global install as a fallback after both user-level candidates", () => {
+  const candidates = _internal.installCandidates(_internal.cliInstallDir("/home/tester"))
+  const local = candidates.filter((item) => item.local)
+  const global = candidates.filter((item) => !item.local)
+  assert.equal(local.length, 2)
+  assert.ok(global.length >= 2)
+  const lastLocal = candidates.lastIndexOf(local.at(-1))
+  const firstGlobal = candidates.indexOf(global[0])
+  assert.ok(firstGlobal > lastLocal)
+  assert.ok(candidates.some((item) => item.file === "npm" && item.args.includes("-g")))
+})
+
+test("summarizes EACCES install failures instead of dumping the npm log", () => {
+  const message = _internal.installFailureText([
+    "npm error code EACCES\nnpm error syscall mkdir\nnpm error path /usr/local/lib/node_modules/bailian-cli\n" +
+      "npm error Error: EACCES: permission denied, mkdir '/usr/local/lib/node_modules/bailian-cli'",
+  ])
+  assert.match(message, /权限/)
+  assert.ok(message.length < 200)
+  assert.doesNotMatch(message, /npm error path/)
+})
+
+test("asks to install the CLI before starting OAuth when it is missing", async () => {
+  const { auth } = await hooks({
+    cliCommand: "bl",
+    runCli: async (_file, args) => {
+      if (args.includes("--version")) throw Object.assign(new Error("missing"), { code: "ENOENT" })
+      throw new Error(`unexpected: ${args.join(" ")}`)
+    },
+  })
+  const prompt = await auth.methods[0].ask({})
+  assert.equal(prompt.type, "select")
+  assert.equal(prompt.key, "installCli")
+  assert.equal(prompt.options[0].value, "install")
+  assert.match(prompt.message, /安装/)
 })

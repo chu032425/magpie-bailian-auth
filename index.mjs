@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { spawn } from "node:child_process"
-import { access, readFile } from "node:fs/promises"
+import { access, mkdir, readFile, writeFile } from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
 
 const PROVIDER = "bailian"
@@ -17,6 +18,7 @@ const CLI_GET_KEY_API = GET_KEY_API
 const CLI_PACKAGE = "bailian-cli@2.22.0"
 const CLI_VERSION = "2.22.0"
 const CLI_TIMEOUT = 120_000
+const CLI_INSTALL_TIMEOUT = 10 * 60 * 1000
 const CLI_LOGIN_TIMEOUT = 10 * 60 * 1000
 const CLI_LOGIN_URL_TIMEOUT = 90_000
 const CLI_LOGIN_WAIT_TIMEOUT = 180_000
@@ -115,6 +117,32 @@ function bailianHome() {
   return home ? path.join(home, ".bailian") : ""
 }
 
+function userHome() {
+  return process.env.USERPROFILE || process.env.HOME || os.homedir() || ""
+}
+
+function cliInstallDir(home = userHome()) {
+  return home ? path.join(home, ".magpie", "bailian-cli") : ""
+}
+
+function installCandidates(dir, bunPath = "") {
+  const list = []
+  const add = (file, args, local = false) => {
+    if (!file) return
+    const key = `${file}\u0000${args.join("\u0000")}`
+    if (list.some((item) => item.key === key)) return
+    list.push({ key, file, args, local })
+  }
+  if (dir) {
+    add("npm", ["install", "--prefix", dir, "--no-fund", "--no-audit", CLI_PACKAGE], true)
+    add("pnpm", ["add", "--dir", dir, CLI_PACKAGE], true)
+  }
+  add("pnpm", ["add", "-g", CLI_PACKAGE])
+  add("npm", ["install", "-g", CLI_PACKAGE])
+  add(bunPath, ["add", "-g", CLI_PACKAGE])
+  return list
+}
+
 function isCliMissing(error) {
   return Boolean(error) && error.code === "ENOENT"
 }
@@ -175,6 +203,9 @@ async function resolveCliCommand(command) {
   const file = text(command?.file)
   const args = Array.isArray(command?.args) ? command.args : []
   if (!file) return command
+  if (/\.(?:mjs|cjs|js)$/i.test(file)) {
+    return { file: process.execPath, args: [file, ...args] }
+  }
   if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(file)) {
     const script = await cliScriptFromShim(file)
     if (script) return { file: process.execPath, args: [script, ...args] }
@@ -733,6 +764,21 @@ function failureMessage(error) {
   return text(error?.message) || "请求失败"
 }
 
+function installFailureText(failures) {
+  const output = failures.filter(Boolean).join("\n")
+  if (/EACCES|EPERM|permission denied/i.test(output)) {
+    return "自动安装 bailian CLI 失败：当前用户没有写入安装目录的权限"
+  }
+  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|network|socket hang up/i.test(output)) {
+    return "自动安装 bailian CLI 失败：无法连接 npm registry，请检查网络或代理"
+  }
+  const firstLine = output
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line && !/^npm (error|warn)/i.test(line))
+  return firstLine ? `自动安装 bailian CLI 失败：${firstLine.slice(0, 300)}` : "自动安装 bailian CLI 失败"
+}
+
 function debugLog(scope, error) {
   if (!process.env.MAGPIE_BAILIAN_DEBUG) return
   const detail = error?.stack ?? error?.message ?? String(error)
@@ -747,7 +793,8 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const fetchImpl = typeof options.fetch === "function" ? options.fetch : (...args) => globalThis.fetch(...args)
   const now = typeof options.now === "function" ? options.now : () => Date.now()
   const homeDir = text(options.bailianHome) || bailianHome()
-  const cliCommand = text(options.cliCommand) || text(process.env.BAILIAN_CLI) || "bl"
+  const explicitCli = text(options.cliCommand) || text(process.env.BAILIAN_CLI)
+  const cliCommand = explicitCli || "bl"
   const cliWorkdir = text(options.cliWorkdir) || undefined
   const keysCache = new Map()
   const workspacesCache = new Map()
@@ -756,7 +803,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const cliRunner = typeof options.runCli === "function" ? options.runCli : runProcess
   const injectedRunner = typeof options.runCli === "function"
   const spawnCli = typeof options.spawn === "function" ? options.spawn : spawn
-  const cli = { path: null }
+  const cli = { path: null, installing: null, installError: null }
   const login = { child: null, url: "", pending: false, generation: 0 }
 
   function cliEnv() {
@@ -798,8 +845,11 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     if (!base) return null
     const located = base.args.length
       ? base.file
-      : (await whichCommand(base.file, cliSearchDirs())) ||
-        (injectedRunner ? base.file : "")
+      : explicitCli
+        ? (await whichCommand(base.file, cliSearchDirs())) || (injectedRunner ? base.file : "")
+        : (await managedCliScript()) ||
+          (await whichCommand(base.file, cliSearchDirs())) ||
+          (injectedRunner ? base.file : "")
     if (!located) return null
     const command = await resolveCliCommand({ file: located, args: base.args })
     try {
@@ -817,8 +867,19 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
+  async function managedCliScript() {
+    if (injectedRunner) return ""
+    const script = cliInstallScript()
+    return script && (await fileExists(script)) ? script : ""
+  }
+
   function cliSearchDirs() {
     const dirs = []
+    const installDir = cliInstallDir()
+    if (installDir) {
+      dirs.push(path.join(installDir, "node_modules", ".bin"))
+      dirs.push(path.join(installDir, "node_modules", "bailian-cli", "dist"))
+    }
     if (process.env.PNPM_HOME) dirs.push(process.env.PNPM_HOME)
     if (process.env.LOCALAPPDATA) {
       dirs.push(path.join(process.env.LOCALAPPDATA, "pnpm"))
@@ -829,57 +890,135 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return dirs
   }
 
-  function installCandidates() {
-    const list = []
-    const add = (file, args) => {
-      if (file && !list.some((item) => item.file === file)) list.push({ file, args })
+  function cliInstallScript() {
+    const dir = cliInstallDir()
+    return dir ? path.join(dir, "node_modules", "bailian-cli", "dist", "bailian.mjs") : ""
+  }
+
+  function installEnv(local) {
+    const env = cliEnv()
+    const dir = cliInstallDir()
+    if (local && dir) {
+      env.NPM_CONFIG_PREFIX = dir
+      env.NPM_CONFIG_CACHE = path.join(dir, ".npm-cache")
+      env.npm_config_prefix = dir
+      env.npm_config_cache = path.join(dir, ".npm-cache")
     }
-    add("pnpm", ["add", "-g", CLI_PACKAGE])
-    add("npm", ["install", "-g", CLI_PACKAGE])
-    const bun = text(process.env.BUN_INSTALL) ? path.join(process.env.BUN_INSTALL, "bin", "bun") : ""
-    add(bun, ["add", "-g", CLI_PACKAGE])
-    return list
+    return env
   }
 
   async function installCli() {
-    let last = ""
-    for (const candidate of installCandidates()) {
+    const failures = []
+    const dir = cliInstallDir()
+    const bun = text(process.env.BUN_INSTALL) ? path.join(process.env.BUN_INSTALL, "bin", "bun") : ""
+    for (const candidate of installCandidates(dir, bun)) {
       try {
-        const located = await whichCommand(candidate.file, cliSearchDirs())
+        if (candidate.local && dir) {
+          await mkdir(dir, { recursive: true })
+          await ensurePackageManifest(dir)
+        }
+        const located =
+          (await whichCommand(candidate.file, cliSearchDirs())) || (injectedRunner ? candidate.file : "")
         if (!located) continue
         const command = await resolveCliCommand({ file: located, args: candidate.args })
         const result = await cliRunner(command.file, command.args, {
           cwd: cliWorkdir,
-          env: cliEnv(),
-          timeout: CLI_TIMEOUT,
+          env: installEnv(candidate.local),
+          timeout: CLI_INSTALL_TIMEOUT,
         })
         if (result.code === 0) return true
-        last = text(result.stderr) || text(result.stdout)
+        failures.push(text(result.stderr) || text(result.stdout))
       } catch (error) {
         if (isCliMissing(error)) continue
-        last = error?.message ?? String(error)
+        failures.push(error?.message ?? String(error))
       }
     }
-    throw cliError(
-      `没有找到 bailian CLI，自动安装也失败了${last ? `：${last}` : ""}。请先运行 npm install -g ${CLI_PACKAGE}`,
-      { code: "cli-install-failed" },
-    )
+    throw cliError(installFailureText(failures), { code: "cli-install-failed" })
   }
 
-  async function cliPath() {
+  async function cliPath({ allowInstall = false } = {}) {
     if (cli.path) return cli.path
     let found = await findCli()
-    if (!found) {
-      await installCli()
-      found = await findCli()
+    if (!found && allowInstall) {
+      found = await beginInstall()
     }
     if (!found) {
-      throw cliError(`没有找到 bailian CLI，请先运行 npm install -g ${CLI_PACKAGE}`, {
-        code: "cli-not-found",
-      })
+      throw (
+        cli.installError ??
+        cliError(
+          `没有找到 bailian CLI，请先运行 ${manualInstallCommand()}，或在 Magpie 里点登录按提示安装`,
+          { code: "cli-not-found" },
+        )
+      )
     }
     cli.path = found
     return found
+  }
+
+  function beginInstall() {
+    if (!cli.installing) {
+      cli.installError = null
+      cli.installStartedAt = now()
+      cli.installing = installAndLocate()
+        .then((found) => {
+          if (found) cli.path = found
+          else if (!cli.installError) {
+            cli.installError = cliError(
+              `安装完成但没有找到 bailian CLI，请运行：${manualInstallCommand()}`,
+              { code: "cli-install-failed" },
+            )
+          }
+          return found
+        })
+        .catch((error) => {
+          cli.installError = error
+          return null
+        })
+        .finally(() => {
+          cli.installing = null
+        })
+    }
+    return cli.installing
+  }
+
+  async function cliReady() {
+    if (cli.path) return true
+    if (cli.installing) return false
+    const found = await findCli()
+    if (!found) return false
+    cli.path = found
+    return true
+  }
+
+  async function installAndLocate() {
+    try {
+      await installCli()
+    } catch (error) {
+      throw cliError(
+        `${failureMessage(error)}\n` +
+          `请在终端运行：${manualInstallCommand()}\n` +
+          "安装完成后重新登录；也可以用 BAILIAN_CLI 指定已安装的 bl 或 bailian.mjs。",
+        { code: "cli-install-failed" },
+      )
+    }
+    return findCli()
+  }
+
+  function manualInstallCommand() {
+    const dir = cliInstallDir()
+    return dir
+      ? `npm install --prefix "${dir}" ${CLI_PACKAGE}`
+      : `npm install -g ${CLI_PACKAGE}`
+  }
+
+  async function ensurePackageManifest(dir) {
+    const manifest = path.join(dir, "package.json")
+    if (await fileExists(manifest)) return
+    await writeFile(
+      manifest,
+      `${JSON.stringify({ name: "magpie-bailian-cli", private: true, version: "0.0.0" }, null, 2)}\n`,
+      "utf8",
+    )
   }
 
   async function authStatus(signal) {
@@ -897,9 +1036,10 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
   async function startLogin() {
     if (login.pending) return true
-    const command = await cliPath()
+    const command = await cliPath({ allowInstall: true })
     login.pending = true
     login.url = ""
+    login.startedAt = now()
     const generation = login.generation
     let child
     try {
@@ -1013,6 +1153,30 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         zh: `在浏览器打开以下链接并登录阿里云：${login.url}  授权后浏览器会跳到 http://127.0.0.1:12345/oauth/callback?code=…&state=…，页面打不开是正常的。把地址栏里的完整 URL 粘贴到这里。`,
       },
       placeholder: "http://127.0.0.1:12345/oauth/callback?code=…&state=…",
+    }
+  }
+
+  function installPrompt() {
+    const startedAt = cli.installStartedAt
+    const installing = Boolean(cli.installing)
+    const seconds = startedAt ? Math.max(0, Math.round((now() - startedAt) / 1000)) : 0
+    const message = cli.installError
+      ? `${failureMessage(cli.installError)} 请在终端运行：${manualInstallCommand()}`
+      : installing
+        ? `正在安装 bailian CLI（阿里云百炼命令行），已用时 ${seconds} 秒。安装到 ~/.magpie/bailian-cli，不需要管理员权限。安装完成后点“继续登录”。`
+        : "首次登录需要安装 bailian CLI（阿里云百炼命令行）。安装到 ~/.magpie/bailian-cli，不需要管理员权限，点“开始安装”即可。"
+    return {
+      type: "select",
+      key: "installCli",
+      message,
+      messages: { zh: message },
+      options: [
+        cli.installError
+          ? { value: "install", label: "重试安装", hint: "重新下载 bailian-cli 2.22.0" }
+          : installing
+            ? { value: "continue", label: "继续登录", hint: "安装完成后点这里" }
+            : { value: "install", label: "开始安装", hint: "下载 bailian-cli 2.22.0" },
+      ],
     }
   }
 
@@ -1387,9 +1551,6 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         },
       }
     } catch (error) {
-      if (isLoginError(error)) {
-        return { type: "failed", error: failureMessage(error) }
-      }
       return { type: "failed", error: failureMessage(error) }
     }
   }
@@ -1400,6 +1561,18 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     label: "阿里云 OAuth（bailian CLI）",
     labels: { zh: "阿里云 OAuth（bailian CLI）", "zh-TW": "阿里雲 OAuth（bailian CLI）" },
     async ask(inputs = {}) {
+      const installChoice = text(inputs.installCli)
+      if (!(await cliReady())) {
+        if (!installChoice) return installPrompt()
+        if (!cli.installing) {
+          cli.installError = null
+          beginInstall()
+        }
+        if (!(await cliReady())) {
+          await Promise.race([cli.installing ?? sleep(1000), sleep(20_000)])
+          if (!(await cliReady())) return installPrompt()
+        }
+      }
       const callback = text(inputs.oauthCallback)
       if (callback) {
         if (!submitLoginUrl(callback)) {
@@ -1568,3 +1741,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 }
 
 export default { id: PROVIDER, server: BailianAuthPlugin }
+
+export const _internal = {
+  cliInstallDir,
+  installCandidates,
+  installFailureText,
+}

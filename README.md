@@ -19,10 +19,10 @@ magpie plugin add C:\repos\magpie插件\bailian-auth
 magpie plugin on bailian
 ```
 
-插件需要 Node.js 18 或更高版本。首次登录时会自动安装 `bailian-cli@2.22.0`；也可以提前手动安装：
+插件需要 Node.js 18 或更高版本。首次登录时会提示安装 `bailian-cli@2.22.0`；也可以提前手动安装：
 
 ```powershell
-pnpm add -g bailian-cli@2.22.0
+npm install --prefix "$HOME/.magpie/bailian-cli" bailian-cli@2.22.0
 ```
 
 如果 `bl` 不在 `PATH` 中，可以用环境变量指定：
@@ -31,7 +31,23 @@ pnpm add -g bailian-cli@2.22.0
 $env:BAILIAN_CLI = "C:\Users\you\AppData\Local\pnpm\bl.CMD"
 ```
 
-插件会自动查找 `PATH`、pnpm 全局目录、npm 全局目录和 Bun 全局目录。
+插件会按以下顺序查找 CLI：
+
+1. `BAILIAN_CLI` 指定的 `bl` 或 `bailian.mjs`
+2. `~/.magpie/bailian-cli/node_modules/bailian-cli/dist/bailian.mjs`（插件自己的安装位置）
+3. `PATH`、pnpm 全局目录、npm 全局目录和 Bun 全局目录
+
+### CLI 自动安装
+
+Magpie 的登录界面只显示一个通用的“正在开始登录…”，没有进度条接口。插件因此在 CLI 缺失时先返回一个安装提示：
+
+- 提示里点“开始安装”，插件会下载 `bailian-cli@2.22.0`，最多等 20 秒后刷新提示，显示“正在安装 … 已用时 N 秒”
+- 安装完成后点“继续登录”，就会进入 OAuth 授权
+- 安装失败时提示里会给出原因（例如没有写权限、连不上 npm registry）和一条可复制的手动安装命令
+
+安装位置固定为当前用户目录下的 `~/.magpie/bailian-cli`，不需要 `root` 或管理员权限，也不会写入 `/usr/local/lib/node_modules`。如果用户目录不可写或没有 `npm`，插件会再尝试全局 `pnpm` / `npm` / Bun；全部失败才报错。
+
+版本固定为 `2.22.0` 是有意的：插件依赖该版本的 `bl usage free`、`bl workspace list` 和 `bl console call` 输出格式，避免上游升级后字段变化导致额度或模型列表读不出来。需要换版本时改 `CLI_PACKAGE`，或用 `BAILIAN_CLI` 指向自己安装的 CLI。
 
 ## 登录（阿里云 OAuth）
 
@@ -118,6 +134,14 @@ $env:MAGPIE_BAILIAN_DEBUG = "1"
 bl auth status --output json
 bl usage free --all --output json
 ```
+
+如果登录卡在“正在开始登录…”，先在终端确认 CLI 能运行：
+
+```powershell
+node "$HOME/.magpie/bailian-cli/node_modules/bailian-cli/dist/bailian.mjs" --version
+```
+
+输出版本号说明安装没问题，问题在 OAuth 流程；报 `EACCES` 或 `permission denied` 说明仍有旧的全局安装尝试，删掉 `~/.magpie/bailian-cli` 后重新点“开始安装”即可。
 
 ## 注意
 
