@@ -108,7 +108,15 @@ async function hooks(options = {}) {
   }
   const plugin = await BailianAuthPlugin(
     { client, magpie },
-    { now: () => NOW, runCli, cliCommand: "bl", spawn: fakeSpawn(prompts), ...options },
+    {
+      now: () => NOW,
+      runCli,
+      cliCommand: "bl",
+      spawn: fakeSpawn(prompts),
+      listen: async () => true,
+      openBrowser: async () => true,
+      ...options,
+    },
   )
   return { ...plugin, saved, prompts }
 }
@@ -220,29 +228,73 @@ beforeEach(() => {
   }
 })
 
-test("opens the OAuth page in the browser before asking for the key", async () => {
+test("opens the OAuth page in the browser and waits on its own callback port", async () => {
   loggedIn = false
-  const { auth, prompts } = await hooks()
+  const opened = []
+  const listened = []
+  const { auth, prompts } = await hooks({
+    openBrowser: async (url) => {
+      opened.push(url)
+      return true
+    },
+    listen: async () => {
+      listened.push(true)
+      return true
+    },
+  })
   const method = auth.methods[0]
 
   const first = await method.ask({})
   assert.equal(first.type, "select")
   assert.equal(first.key, "oauthReady")
-  assert.deepEqual(first.options.map((option) => option.value), ["done", "paste"])
+  assert.deepEqual(first.options.map((option) => option.value), ["done", "reopen", "paste"])
   assert.match(first.message, /oauth2\/v1\/auth|signin\.aliyun/)
   assert.match(first.message, /浏览器/)
+  assert.equal(listened.length, 1)
+  assert.equal(opened.length, 1)
+  assert.match(opened[0], /^https:\/\//)
   assert.ok(prompts.some((args) => args.slice(0, 2).join(" ") === "auth login"))
-  assert.ok(!prompts.at(-1).includes("--no-browser"))
+  assert.ok(prompts.at(-1).includes("--no-browser"))
+})
+
+test("reopens the browser without starting a second login", async () => {
+  loggedIn = false
+  const opened = []
+  const { auth, prompts } = await hooks({
+    openBrowser: async (url) => {
+      opened.push(url)
+      return true
+    },
+  })
+  const first = await auth.methods[0].ask({})
+  assert.equal(first.key, "oauthReady")
+  const spawned = prompts.length
+
+  const again = await auth.methods[0].ask({ oauthReady: "reopen" })
+  assert.equal(again.key, "oauthReady")
+  assert.deepEqual(again.options.map((option) => option.value), ["done", "reopen", "paste"])
+  assert.match(again.message, /重新尝试/)
+  assert.equal(opened.length, 2)
+  assert.equal(prompts.length, spawned)
+})
+
+test("offers the paste fallback when the callback port is taken", async () => {
+  loggedIn = false
+  const { auth } = await hooks({ listen: async () => false })
+  const prompt = await auth.methods[0].ask({})
+  assert.equal(prompt.type, "password")
+  assert.equal(prompt.key, "oauthCallback")
+  assert.match(prompt.message, /12345/)
 })
 
 test("keeps a manual callback fallback when the browser cannot be opened", async () => {
   loggedIn = false
-  const { auth, prompts } = await hooks()
-  const prompt = await auth.methods[0].ask({ oauthReady: "paste" })
+  const { auth } = await hooks({ openBrowser: async () => false })
+  const prompt = await auth.methods[0].ask({})
   assert.equal(prompt.type, "password")
   assert.equal(prompt.key, "oauthCallback")
   assert.match(prompt.message, /oauth2\/v1\/auth|signin\.aliyun/)
-  assert.ok(prompts.at(-1).includes("--no-browser"))
+  assert.match(prompt.message, /手动/)
 })
 
 test("continues to key selection once the browser sign-in finished", async () => {

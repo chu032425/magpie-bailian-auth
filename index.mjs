@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { spawn } from "node:child_process"
 import { access, mkdir, readFile, writeFile } from "node:fs/promises"
+import http from "node:http"
 import os from "node:os"
 import path from "node:path"
 
@@ -13,8 +14,6 @@ const DEFAULT_ENDPOINT = "dashscope.aliyuncs.com"
 const DEFAULT_BASE_URL = `https://${DEFAULT_ENDPOINT}/compatible-mode/v1`
 const LIST_KEYS_API = "zeldaEasy.bailian-dash-workspace.api-key.listApiKeys4Agent"
 const GET_KEY_API = "zeldaEasy.bailian-dash-workspace.api-key.getApiKey4Agent"
-const CLI_LIST_KEYS_API = LIST_KEYS_API
-const CLI_GET_KEY_API = GET_KEY_API
 const CLI_PACKAGE = "bailian-cli@2.22.0"
 const CLI_VERSION = "2.22.0"
 const CLI_TIMEOUT = 120_000
@@ -25,6 +24,10 @@ const CLI_LOGIN_WAIT_TIMEOUT = 180_000
 const CLI_LOGIN_CONFIRM_WAIT = 20_000
 const LOGIN_SETTLE_GRACE = 3_000
 const LOGIN_POLL_INTERVAL = 500
+const CALLBACK_HOST = "127.0.0.1"
+const CALLBACK_PORT = 12345
+const CALLBACK_PATH = "/oauth/callback"
+const CALLBACK_ORIGIN = `http://${CALLBACK_HOST}:${CALLBACK_PORT}`
 const TIMEOUT = 20_000
 const KEYS_TTL = 5 * 60 * 1000
 const QUOTA_TTL = 60 * 1000
@@ -54,7 +57,7 @@ class BailianError extends Error {
   }
 }
 
-function expired(message = "百炼登录已过期，请重新登录（bl auth login --oauth）") {
+function expired(message = "百炼登录已过期，请重新登录") {
   return Object.assign(new Error(message), { signIn: "expired" })
 }
 
@@ -759,11 +762,25 @@ function makeModel(id, row, baseURL, catalog) {
 function failureMessage(error) {
   if (error?.name === "AbortError") return "请求已取消"
   const message = text(error?.message)
-  if (message && /^请打开链接完成百炼登录/.test(message)) return message
-  if (isLoginError(error)) return message || "百炼登录已过期，请重新运行 bl auth login --oauth"
+  if (isLoginError(error)) return message || "百炼登录已过期，请重新登录"
   if (message) return message
   if (text(error?.hint)) return error.hint
   return text(error?.message) || "请求失败"
+}
+
+// browserCommands is how to hand url to the desktop's browser, tried in
+// order. On Windows rundll32 takes the URL as a single argument, so a %
+// or & in it survives; cmd's start (what bailian-cli itself uses) is the
+// fallback for machines where rundll32's handler is missing.
+function browserCommands(url, platform = process.platform) {
+  if (platform === "win32") {
+    return [
+      { file: "rundll32.exe", args: ["url.dll,FileProtocolHandler", url] },
+      { file: "cmd.exe", args: ["/d", "/v:off", "/s", "/c", `"start "" "${url.replaceAll('"', '""')}"`] },
+    ]
+  }
+  if (platform === "darwin") return [{ file: "open", args: [url] }]
+  return [{ file: "xdg-open", args: [url] }]
 }
 
 function installFailureText(failures) {
@@ -805,6 +822,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const cliRunner = typeof options.runCli === "function" ? options.runCli : runProcess
   const injectedRunner = typeof options.runCli === "function"
   const spawnCli = typeof options.spawn === "function" ? options.spawn : spawn
+  const openBrowserImpl =
+    typeof options.openBrowser === "function" ? options.openBrowser : (url) => openBrowser(url)
+  const listenImpl = typeof options.listen === "function" ? options.listen : listenForCallback
   const cli = { path: null, installing: null, installError: null }
   const login = { child: null, url: "", pending: false, generation: 0 }
 
@@ -1032,39 +1052,25 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
+  // The CLI prints the authorize page first and the loopback redirect
+  // second; only the former is a page to open.
   function oauthUrlOf(output) {
-    return text(String(output ?? "").match(/https:\/\/\S+/)?.[0])
-  }
-
-  function callbackUrlOf(output) {
-    return text(String(output ?? "").match(/https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/oauth\/callback\S*/)?.[0])
-  }
-
-  function callbackTarget() {
-    if (login.callback) return login.callback
-    if (!login.url) return ""
-    try {
-      const redirect = new URL(login.url).searchParams.get("redirect_uri")
-      return redirect && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\//.test(redirect) ? redirect : ""
-    } catch {
-      return ""
+    for (const match of String(output ?? "").matchAll(/https:\/\/[^\s"'<>]+/g)) {
+      const url = match[0].replace(/[),.;]+$/, "")
+      if (!url.startsWith(CALLBACK_ORIGIN)) return url
     }
+    return ""
   }
 
-  async function startLogin({ noBrowser = false } = {}) {
-    if (login.pending && !noBrowser) return true
-    stopLogin()
+  async function startLogin() {
+    if (login.pending) return true
     const command = await cliPath({ allowInstall: true })
     login.pending = true
     login.url = ""
-    login.callback = ""
-    login.noBrowser = noBrowser
-    login.startedAt = now()
     const generation = ++login.generation
     let child
     try {
-      const flags = noBrowser ? ["auth", "login", "--oauth", "--no-browser"] : ["auth", "login", "--oauth"]
-      child = spawnCli(command.file, [...command.args, ...flags], {
+      child = spawnCli(command.file, [...command.args, "auth", "login", "--oauth", "--no-browser"], {
         cwd: cliWorkdir,
         env: cliEnv(),
         windowsHide: true,
@@ -1077,22 +1083,11 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
     login.child = child
     let output = ""
-    let submitted = false
     const collect = (chunk) => {
       output += chunk.toString()
       if (!login.url) {
         const url = oauthUrlOf(output)
         if (url) login.url = url
-      }
-      if (!login.callback) {
-        const callback = callbackUrlOf(output)
-        if (callback) login.callback = callback
-      }
-      const code = text(output.match(/[?&]code=([^&\s]+)/)?.[1])
-      const state = text(output.match(/[?&]state=([^&\s]+)/)?.[1])
-      if (!submitted && noBrowser && code && state) {
-        submitted = true
-        submitLoginUrl(`http://127.0.0.1:12345/oauth/callback?code=${code}&state=${state}`)
       }
     }
     child.stdout?.on("data", collect)
@@ -1101,6 +1096,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       if (generation !== login.generation) return
       login.pending = false
       login.child = null
+      closeCallbackServer()
     }
     child.on("error", (error) => {
       debugLog("login.error", error)
@@ -1127,36 +1123,20 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return true
   }
 
-  function stopLogin() {
-    const child = login.child
-    login.generation++
-    login.pending = false
-    login.child = null
-    login.url = ""
-    login.callback = ""
-    if (!child) return
+  function closeCallbackServer() {
+    const server = login.server
+    login.server = null
+    if (!server) return
     try {
-      child.kill("SIGKILL")
+      server.close()
     } catch {
-      // The process may have exited already.
+      // The server may not be listening.
     }
   }
 
-  async function ensureLogin(signal, runOptions = {}) {
-    const status = await authStatus(signal)
-    if (hasConsoleAuth(status)) return
-    if (runOptions.interactive === false) {
-      throw expired("百炼登录已过期，请重新登录（bl auth login --oauth）")
-    }
-    await startLogin()
-    const started = now()
-    while (!login.url && login.pending && now() - started < CLI_LOGIN_URL_TIMEOUT) {
-      await sleep(500, signal)
-    }
-    if (!login.url) {
-      throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
-    }
-    throw expired(`请在浏览器完成百炼登录：${login.url}`)
+  async function ensureLogin(signal) {
+    if (await signedIn()) return
+    throw expired("百炼登录已过期，请重新登录")
   }
 
   async function signedIn() {
@@ -1199,7 +1179,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const message =
       `${reason ? `${reason}\n` : ""}${link}` +
       "已尝试在默认浏览器打开阿里云授权页。完成登录和授权后点“已完成授权”，插件会自动继续读取 API Key；" +
-      "如果浏览器没有打开或回调失败，可以改用粘贴回调 URL。"
+      "如果浏览器没有打开，点“重新打开浏览器”；回调失败则改用粘贴回调 URL。"
     return {
       type: "select",
       key: "oauthReady",
@@ -1207,21 +1187,30 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       messages: { zh: message },
       options: [
         { value: "done", label: "已完成授权", hint: "自动继续" },
+        { value: "reopen", label: "重新打开浏览器", hint: "浏览器没有弹出时点这里" },
         { value: "paste", label: "粘贴回调 URL", hint: "浏览器没有自动回调时使用" },
       ],
     }
   }
 
-  async function beginAuthorize() {
+  async function beginAuthorize({ reopen = false } = {}) {
     const status = await authStatus(undefined)
     if (hasConsoleAuth(status)) return null
-    if (!(login.pending && login.child && login.noBrowser !== true)) await startLogin()
-    if (await waitForLoginUrl()) return authorizePrompt()
-    await startLogin({ noBrowser: true })
-    if (!(await waitForLoginUrl())) {
-      throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
+    if (!(login.pending && login.child)) {
+      await startLogin()
+      if (!(await waitForLoginUrl())) {
+        throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
+      }
     }
-    return pastePrompt("CLI 没能自动打开浏览器，请手动打开下面的链接。")
+    const listening = await listenImpl()
+    if (!listening) {
+      return pastePrompt("本地回调端口 12345 被占用，授权后请把浏览器地址栏的完整 URL 粘贴到这里。")
+    }
+    const opened = await openBrowserImpl(login.url)
+    if (!opened) {
+      return pastePrompt("没能自动打开浏览器，请手动打开下面的链接。")
+    }
+    return authorizePrompt(reopen ? "已重新尝试打开浏览器。如果仍然没有弹出，请手动打开上面的链接。" : "")
   }
 
   async function waitForLoginUrl() {
@@ -1232,36 +1221,110 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return Boolean(login.url)
   }
 
-  async function submitCallback(value) {
-    const pasted = text(value)
-    if (!(login.pending && login.child)) {
-      await startLogin({ noBrowser: true })
-      await waitForLoginUrl()
-    }
-    const target = callbackTarget()
-    if (target && login.noBrowser !== true) {
-      const delivered = await deliverCallback(target, pasted)
-      if (delivered) return waitForLogin(undefined, CLI_LOGIN_WAIT_TIMEOUT)
-    }
-    if (!submitLoginUrl(pasted)) return false
-    return waitForLogin(undefined, CLI_LOGIN_WAIT_TIMEOUT)
-  }
-
-  async function deliverCallback(target, pasted) {
+  async function listenForCallback() {
+    if (login.server) return true
+    const server = http.createServer((request, response) => {
+      const url = new URL(request.url ?? "/", CALLBACK_ORIGIN)
+      if (url.pathname !== CALLBACK_PATH) {
+        response.writeHead(404, { "content-type": "text/plain; charset=utf-8" }).end("Not found")
+        return
+      }
+      const query = url.searchParams
+      const code = text(query.get("code"))
+      const state = text(query.get("state"))
+      const error = text(query.get("error_description")) || text(query.get("error"))
+      const escape = (value) =>
+        String(value).replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)
+      const page = (title, detail) =>
+        `<!doctype html><meta charset="utf-8"><title>${title}</title>` +
+        `<body style="font:16px/1.6 system-ui;padding:40px">` +
+        `<h2>${title}</h2><p>${escape(detail)}</p></body>`
+      if (error) {
+        response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(
+          page("登录失败", error),
+        )
+        return
+      }
+      if (!code || !state) {
+        response.writeHead(400, { "content-type": "text/html; charset=utf-8" }).end(
+          page("回调缺少参数", "请重新发起登录。"),
+        )
+        return
+      }
+      const callback = new URLSearchParams({ code, state })
+      const submitted = submitLoginUrl(`${CALLBACK_ORIGIN}${CALLBACK_PATH}?${callback}`)
+      response
+        .writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
+        .end(
+          page(
+            submitted ? "已收到授权" : "登录进程已结束",
+            submitted ? "可以关闭此页面，回到 Magpie 继续。" : "请回到 Magpie 重新发起登录。",
+          ),
+        )
+    })
     try {
-      const url = new URL(target)
-      const query = new URL(pasted).searchParams
-      const code = query.get("code")
-      const state = query.get("state")
-      if (!code || !state) return false
-      url.searchParams.set("code", code)
-      url.searchParams.set("state", state)
-      const response = await fetchImpl(url.toString(), { redirect: "error" })
-      return response.ok
+      await new Promise((resolve, reject) => {
+        server.once("error", reject)
+        server.listen(CALLBACK_PORT, CALLBACK_HOST, () => {
+          server.off("error", reject)
+          resolve()
+        })
+      })
     } catch (error) {
-      debugLog("login.deliver", error)
+      debugLog("login.listen", error)
       return false
     }
+    login.server = server
+    return true
+  }
+
+  function launch(command) {
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (opened) => {
+        if (settled) return
+        settled = true
+        resolve(opened)
+      }
+      try {
+        const child = spawn(command.file, command.args, {
+          windowsHide: true,
+          windowsVerbatimArguments: process.platform === "win32",
+          stdio: "ignore",
+        })
+        child.on("error", (error) => {
+          debugLog("login.open", error)
+          finish(false)
+        })
+        child.on("close", (code) => finish(code === 0))
+      } catch (error) {
+        debugLog("login.open", error)
+        finish(false)
+      }
+      // A browser left running is a success even if the launcher's own
+      // process never exits.
+      setTimeout(() => finish(true), 3_000).unref?.()
+    })
+  }
+
+  async function openBrowser(url) {
+    const target = text(url)
+    if (!target) return false
+    for (const command of browserCommands(target)) {
+      if (await launch(command)) return true
+    }
+    return false
+  }
+
+  async function submitCallback(value) {
+    if (!(login.pending && login.child)) {
+      await startLogin()
+      if (!(await waitForLoginUrl())) {
+        throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
+      }
+    }
+    if (!submitLoginUrl(value)) return false
+    return waitForLogin(undefined, CLI_LOGIN_WAIT_TIMEOUT)
   }
 
   function installPrompt() {
@@ -1348,7 +1411,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const hit = quotaCache.get(cacheKey)
     if (!force && hit && now() - hit.at < QUOTA_TTL) return { auth, ...hit.value }
 
-    await ensureLogin(signal, { interactive: false })
+    await ensureLogin(signal)
     const rows = await listQuotaRows(signal)
     const candidates = chatRows(rows, now())
     const available = candidates.filter((row) => isAvailableRow(row, now()))
@@ -1521,13 +1584,13 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   }
 
   async function listKeys(signal) {
-    await ensureLogin(signal, { interactive: false })
+    await ensureLogin(signal)
     const items = []
     const seen = new Set()
     for (let page = 1; page <= MAX_PAGES; page++) {
       const data = { reqDTO: { pageNo: page, pageSize: PAGE_SIZE } }
       const json = await runCliJson(
-        ["console", "call", "--api", CLI_LIST_KEYS_API, "--data", JSON.stringify(data)],
+        ["console", "call", "--api", LIST_KEYS_API, "--data", JSON.stringify(data)],
         { signal },
       )
       const payload = businessPayload(json)
@@ -1569,7 +1632,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     ]) {
       try {
         const json = await runCliJson(
-          ["console", "call", "--api", CLI_GET_KEY_API, "--data", JSON.stringify(data)],
+          ["console", "call", "--api", GET_KEY_API, "--data", JSON.stringify(data)],
           { signal },
         )
         const item = keyItems(businessPayload(json))[0]
@@ -1619,7 +1682,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
   async function authorize(inputs, { signal } = {}) {
     try {
-      await ensureLogin(signal, { interactive: false })
+      await ensureLogin(signal)
       const keys = await getKeys(signal)
       const keyId = text(inputs?.keyId)
       if (!keyId) return { type: "failed", error: "请选择要使用的百炼 API Key" }
@@ -1688,10 +1751,17 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           if (!(await submitCallback(callback))) {
             throw new BailianError("OAuth 回调未被接受，请重新登录并粘贴完整的回调 URL")
           }
+        } else if (ready === "reopen") {
+          const prompt = await beginAuthorize({ reopen: true })
+          if (prompt) return prompt
         } else if (ready === "paste") {
-          if (!(login.pending && callbackTarget())) {
-            await startLogin({ noBrowser: true })
-            await waitForLoginUrl()
+          if (!(login.pending && login.child)) {
+            await startLogin()
+            if (!(await waitForLoginUrl())) {
+              throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", {
+                code: "cli-login-failed",
+              })
+            }
           }
           return pastePrompt()
         } else if (ready === "done") {
