@@ -220,15 +220,42 @@ beforeEach(() => {
   }
 })
 
-test("asks for the OAuth callback, then the key, then the full key when masked", async () => {
+test("opens the OAuth page in the browser before asking for the key", async () => {
   loggedIn = false
-  const { auth } = await hooks()
+  const { auth, prompts } = await hooks()
   const method = auth.methods[0]
 
   const first = await method.ask({})
-  assert.equal(first.type, "password")
-  assert.equal(first.key, "oauthCallback")
+  assert.equal(first.type, "select")
+  assert.equal(first.key, "oauthReady")
+  assert.deepEqual(first.options.map((option) => option.value), ["done", "paste"])
   assert.match(first.message, /oauth2\/v1\/auth|signin\.aliyun/)
+  assert.match(first.message, /浏览器/)
+  assert.ok(prompts.some((args) => args.slice(0, 2).join(" ") === "auth login"))
+  assert.ok(!prompts.at(-1).includes("--no-browser"))
+})
+
+test("keeps a manual callback fallback when the browser cannot be opened", async () => {
+  loggedIn = false
+  const { auth, prompts } = await hooks()
+  const prompt = await auth.methods[0].ask({ oauthReady: "paste" })
+  assert.equal(prompt.type, "password")
+  assert.equal(prompt.key, "oauthCallback")
+  assert.match(prompt.message, /oauth2\/v1\/auth|signin\.aliyun/)
+  assert.ok(prompts.at(-1).includes("--no-browser"))
+})
+
+test("continues to key selection once the browser sign-in finished", async () => {
+  loggedIn = false
+  const { auth, prompts } = await hooks()
+  const first = await auth.methods[0].ask({})
+  assert.equal(first.key, "oauthReady")
+  const spawned = prompts.length
+  loggedIn = true
+  const next = await auth.methods[0].ask({ oauthReady: "done" })
+  assert.equal(next.type, "select")
+  assert.equal(next.key, "keyId")
+  assert.equal(prompts.length, spawned)
 })
 
 test("lists keys through the CLI console call and selects one", async () => {
@@ -310,8 +337,8 @@ test("does not treat an API-key-only session as a console login", async () => {
   }))
   const { auth } = await hooks()
   const prompt = await auth.methods[0].ask({})
-  assert.equal(prompt.type, "password")
-  assert.equal(prompt.key, "oauthCallback")
+  assert.equal(prompt.type, "select")
+  assert.equal(prompt.key, "oauthReady")
 })
 
 test("lists every model with balance and drops exhausted or expired rows", async () => {

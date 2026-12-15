@@ -22,7 +22,9 @@ const CLI_INSTALL_TIMEOUT = 10 * 60 * 1000
 const CLI_LOGIN_TIMEOUT = 10 * 60 * 1000
 const CLI_LOGIN_URL_TIMEOUT = 90_000
 const CLI_LOGIN_WAIT_TIMEOUT = 180_000
+const CLI_LOGIN_CONFIRM_WAIT = 20_000
 const LOGIN_SETTLE_GRACE = 3_000
+const LOGIN_POLL_INTERVAL = 500
 const TIMEOUT = 20_000
 const KEYS_TTL = 5 * 60 * 1000
 const QUOTA_TTL = 60 * 1000
@@ -1034,16 +1036,35 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return text(String(output ?? "").match(/https:\/\/\S+/)?.[0])
   }
 
-  async function startLogin() {
-    if (login.pending) return true
+  function callbackUrlOf(output) {
+    return text(String(output ?? "").match(/https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/oauth\/callback\S*/)?.[0])
+  }
+
+  function callbackTarget() {
+    if (login.callback) return login.callback
+    if (!login.url) return ""
+    try {
+      const redirect = new URL(login.url).searchParams.get("redirect_uri")
+      return redirect && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\//.test(redirect) ? redirect : ""
+    } catch {
+      return ""
+    }
+  }
+
+  async function startLogin({ noBrowser = false } = {}) {
+    if (login.pending && !noBrowser) return true
+    stopLogin()
     const command = await cliPath({ allowInstall: true })
     login.pending = true
     login.url = ""
+    login.callback = ""
+    login.noBrowser = noBrowser
     login.startedAt = now()
-    const generation = login.generation
+    const generation = ++login.generation
     let child
     try {
-      child = spawnCli(command.file, [...command.args, "auth", "login", "--oauth", "--no-browser"], {
+      const flags = noBrowser ? ["auth", "login", "--oauth", "--no-browser"] : ["auth", "login", "--oauth"]
+      child = spawnCli(command.file, [...command.args, ...flags], {
         cwd: cliWorkdir,
         env: cliEnv(),
         windowsHide: true,
@@ -1063,9 +1084,13 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         const url = oauthUrlOf(output)
         if (url) login.url = url
       }
+      if (!login.callback) {
+        const callback = callbackUrlOf(output)
+        if (callback) login.callback = callback
+      }
       const code = text(output.match(/[?&]code=([^&\s]+)/)?.[1])
       const state = text(output.match(/[?&]state=([^&\s]+)/)?.[1])
-      if (!submitted && code && state) {
+      if (!submitted && noBrowser && code && state) {
         submitted = true
         submitLoginUrl(`http://127.0.0.1:12345/oauth/callback?code=${code}&state=${state}`)
       }
@@ -1102,6 +1127,21 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return true
   }
 
+  function stopLogin() {
+    const child = login.child
+    login.generation++
+    login.pending = false
+    login.child = null
+    login.url = ""
+    login.callback = ""
+    if (!child) return
+    try {
+      child.kill("SIGKILL")
+    } catch {
+      // The process may have exited already.
+    }
+  }
+
   async function ensureLogin(signal, runOptions = {}) {
     const status = await authStatus(signal)
     if (hasConsoleAuth(status)) return
@@ -1116,7 +1156,12 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     if (!login.url) {
       throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
     }
-    throw expired(`请打开链接完成百炼登录：${login.url}`)
+    throw expired(`请在浏览器完成百炼登录：${login.url}`)
+  }
+
+  async function signedIn() {
+    const status = await authStatus(undefined).catch(() => null)
+    return hasConsoleAuth(status)
   }
 
   async function waitForLogin(signal, timeout = CLI_LOGIN_WAIT_TIMEOUT) {
@@ -1130,29 +1175,92 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         if (Date.now() - closedAt >= LOGIN_SETTLE_GRACE) return false
       }
       if (Date.now() - started >= timeout) return false
-      await sleep(500, signal)
+      await sleep(LOGIN_POLL_INTERVAL, signal)
     }
   }
 
-  async function loginPrompt(signal) {
-    const status = await authStatus(signal)
-    if (hasConsoleAuth(status)) return null
-    await startLogin()
-    const started = now()
-    while (!login.url && login.pending && now() - started < CLI_LOGIN_URL_TIMEOUT) {
-      await sleep(500, signal)
-    }
-    if (!login.url) {
-      throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
-    }
+  function pastePrompt(reason = "") {
+    const link = login.url ? `授权链接：${login.url}\n` : ""
+    const message =
+      `${reason ? `${reason}\n` : ""}${link}` +
+      "在浏览器打开链接并登录阿里云。授权后浏览器会跳到 http://127.0.0.1:12345/oauth/callback?code=…&state=…，" +
+      "页面打不开是正常的。把地址栏里的完整 URL 粘贴到这里。"
     return {
       type: "password",
       key: "oauthCallback",
-      message: `在浏览器打开以下链接并登录阿里云：${login.url}  授权后浏览器会跳到 http://127.0.0.1:12345/oauth/callback?code=…&state=…，页面打不开是正常的。把地址栏里的完整 URL 粘贴到这里。`,
-      messages: {
-        zh: `在浏览器打开以下链接并登录阿里云：${login.url}  授权后浏览器会跳到 http://127.0.0.1:12345/oauth/callback?code=…&state=…，页面打不开是正常的。把地址栏里的完整 URL 粘贴到这里。`,
-      },
+      message,
+      messages: { zh: message },
       placeholder: "http://127.0.0.1:12345/oauth/callback?code=…&state=…",
+    }
+  }
+
+  function authorizePrompt(reason = "") {
+    const link = login.url ? `授权链接：${login.url}\n` : ""
+    const message =
+      `${reason ? `${reason}\n` : ""}${link}` +
+      "已尝试在默认浏览器打开阿里云授权页。完成登录和授权后点“已完成授权”，插件会自动继续读取 API Key；" +
+      "如果浏览器没有打开或回调失败，可以改用粘贴回调 URL。"
+    return {
+      type: "select",
+      key: "oauthReady",
+      message,
+      messages: { zh: message },
+      options: [
+        { value: "done", label: "已完成授权", hint: "自动继续" },
+        { value: "paste", label: "粘贴回调 URL", hint: "浏览器没有自动回调时使用" },
+      ],
+    }
+  }
+
+  async function beginAuthorize() {
+    const status = await authStatus(undefined)
+    if (hasConsoleAuth(status)) return null
+    if (!(login.pending && login.child && login.noBrowser !== true)) await startLogin()
+    if (await waitForLoginUrl()) return authorizePrompt()
+    await startLogin({ noBrowser: true })
+    if (!(await waitForLoginUrl())) {
+      throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
+    }
+    return pastePrompt("CLI 没能自动打开浏览器，请手动打开下面的链接。")
+  }
+
+  async function waitForLoginUrl() {
+    const started = now()
+    while (!login.url && login.pending && now() - started < CLI_LOGIN_URL_TIMEOUT) {
+      await sleep(LOGIN_POLL_INTERVAL)
+    }
+    return Boolean(login.url)
+  }
+
+  async function submitCallback(value) {
+    const pasted = text(value)
+    if (!(login.pending && login.child)) {
+      await startLogin({ noBrowser: true })
+      await waitForLoginUrl()
+    }
+    const target = callbackTarget()
+    if (target && login.noBrowser !== true) {
+      const delivered = await deliverCallback(target, pasted)
+      if (delivered) return waitForLogin(undefined, CLI_LOGIN_WAIT_TIMEOUT)
+    }
+    if (!submitLoginUrl(pasted)) return false
+    return waitForLogin(undefined, CLI_LOGIN_WAIT_TIMEOUT)
+  }
+
+  async function deliverCallback(target, pasted) {
+    try {
+      const url = new URL(target)
+      const query = new URL(pasted).searchParams
+      const code = query.get("code")
+      const state = query.get("state")
+      if (!code || !state) return false
+      url.searchParams.set("code", code)
+      url.searchParams.set("state", state)
+      const response = await fetchImpl(url.toString(), { redirect: "error" })
+      return response.ok
+    } catch (error) {
+      debugLog("login.deliver", error)
+      return false
     }
   }
 
@@ -1574,16 +1682,26 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         }
       }
       const callback = text(inputs.oauthCallback)
-      if (callback) {
-        if (!submitLoginUrl(callback)) {
-          throw new BailianError("登录进程已结束，请重新发起 OAuth 登录")
+      const ready = text(inputs.oauthReady)
+      if (!(await signedIn())) {
+        if (callback) {
+          if (!(await submitCallback(callback))) {
+            throw new BailianError("OAuth 回调未被接受，请重新登录并粘贴完整的回调 URL")
+          }
+        } else if (ready === "paste") {
+          if (!(login.pending && callbackTarget())) {
+            await startLogin({ noBrowser: true })
+            await waitForLoginUrl()
+          }
+          return pastePrompt()
+        } else if (ready === "done") {
+          if (!(await waitForLogin(undefined, CLI_LOGIN_CONFIRM_WAIT))) {
+            return authorizePrompt("还没有收到阿里云回调。如果浏览器已显示授权成功，请稍等再点一次。")
+          }
+        } else {
+          const prompt = await beginAuthorize()
+          if (prompt) return prompt
         }
-        if (!(await waitForLogin(undefined))) {
-          throw new BailianError("OAuth 回调未被接受，请重新登录并粘贴完整的回调 URL")
-        }
-      } else {
-        const prompt = await loginPrompt(undefined)
-        if (prompt) return prompt
       }
       const keys = await getKeys(undefined)
       if (!keys.length) {
