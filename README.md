@@ -1,6 +1,11 @@
 # 阿里百炼免费模型（Magpie 插件）
 
-这个插件让 Magpie 使用阿里云百炼控制台里的免费额度模型。登录方式是粘贴百炼控制台的 Cookie，不需要另外填写 Magpie 的 API Key。
+这个插件让 Magpie 使用阿里云百炼账号里的免费额度模型。
+
+- 登录方式：阿里云 OAuth，由官方 `bailian-cli`（`bl`）完成并保存凭据
+- 不需要 Cookie、AccessKey ID / Secret，也不需要手工填写 API Key
+- 额度、API Key 列表和工作空间全部通过 CLI 读取
+- 模型列表只保留仍有免费额度、且能通过对话接口调用的模型
 
 ## 安装
 
@@ -14,78 +19,110 @@ magpie plugin add C:\repos\magpie插件\bailian-auth
 magpie plugin on bailian
 ```
 
-## 登录
+插件需要 Node.js 18 或更高版本。首次登录时会自动安装 `bailian-cli@2.22.0`；也可以提前手动安装：
 
-1. 在浏览器打开并登录 [阿里云百炼控制台](https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key)。
-2. 按 `F12` 打开开发者工具，切到 `Network`（网络）面板。
-3. 刷新页面，点任意发往 `bailian.console.aliyun.com` 的请求。
-4. 在 `Request Headers` 里找到 `Cookie:`，复制整行的值（不含 `Cookie:` 前缀也可以）。
-5. 回到 Magpie，选择百炼，粘贴 Cookie。
+```powershell
+pnpm add -g bailian-cli@2.22.0
+```
 
-插件会用 Cookie 调用控制台接口，读取你账号下的 API Key 和工作空间。Cookie 等同于登录凭据，请不要写进截图、日志或公开仓库。
+如果 `bl` 不在 `PATH` 中，可以用环境变量指定：
+
+```powershell
+$env:BAILIAN_CLI = "C:\Users\you\AppData\Local\pnpm\bl.CMD"
+```
+
+插件会自动查找 `PATH`、pnpm 全局目录、npm 全局目录和 Bun 全局目录。
+
+## 登录（阿里云 OAuth）
+
+1. 在 Magpie 中选择百炼，点击登录。
+2. 插件会运行 `bl auth login --oauth --no-browser`，并显示一条阿里云授权链接。
+3. 在浏览器打开链接并登录阿里云，同意授权。
+4. 浏览器会跳转到 `http://127.0.0.1:12345/oauth/callback?code=…&state=…`。页面打不开是正常的。
+5. 复制地址栏里的**完整 URL**，粘贴回 Magpie。
+6. 登录成功后，插件读取账号下的 API Key 列表，并让你选择本次要使用的 Key。
+
+登录凭据由 `bailian-cli` 保存在 `~/.bailian`（可用 `BAILIAN_CONFIG_DIR` 改写）。CLI 会自行使用 OAuth refresh token 和临时 STS 续期，插件不再保存 Cookie。
+
+### 关于“自动刷新”
+
+- OAuth 的续期由 CLI 负责，不需要插件每 5 分钟请求一次接口保活。
+- `bl auth status` 只反映本地凭据，不会在线验证权限；真正的过期会在调用额度或 Key 接口时暴露。
+- 登录过期后，重新走一次上面的 OAuth 流程即可。
+- 容器或远程服务器没有浏览器时，仍然需要人工在电脑或手机上完成授权，再把完整回调 URL 粘回 CLI。这不是无人值守登录。
 
 ## 选择 API Key
 
-Cookie 验证成功后，插件会列出账号下所有 API Key。列表通常只显示前几位、星号和末几位的脱敏值，这是控制台本身的限制：
+登录后会列出所有 API Key，每一项显示描述、所属工作空间和脱敏 Key。插件按 API Key ID 去重，分页读取，每页 100 条。
 
-- 如果接口返回了完整 Key，插件会直接使用它。
-- 如果只返回脱敏值，插件会再询问完整 Key。
-- 完整 Key 只会在创建或重置时显示一次。已有 Key 可以在控制台的 API Key 页面点“重置”，生成并复制一个新 Key，再粘贴到 Magpie。
+列表中的 Key 通常只显示前几位、星号和末几位，这是控制台接口本身的限制：
 
-插件不会自动重置 Key，因为重置可能让已经使用旧 Key 的应用立即失效。
+- 如果 CLI 返回了完整 Key，插件直接使用它。
+- 如果只返回脱敏值，插件会再询问一次完整 Key。
+- 完整 Key 只会在创建或重置时显示一次。已有 Key 可以在控制台点“重置”生成新 Key，再粘贴到 Magpie。
 
-## Base URL 怎么拼接
+插件不会自动重置 Key，因为重置会让正在使用旧 Key 的应用立即失效。选中的 Key 会作为 Magpie 的账号密钥保存；不同工作空间的 Key 对应不同的 Base URL。
 
-插件读取所选 Key 所属工作空间的 `endpoint`，然后拼成：
+## Base URL
 
-- OpenAI 兼容接口：`https://<endpoint>/compatible-mode/v1`
-- Anthropic 兼容接口：`https://<endpoint>/apps/anthropic`
+插件通过 `bl workspace list` 读取工作空间。CLI 通常只返回 `workspaceId`，因此插件按百炼的固定格式拼接：
 
-如果工作空间没有返回 `endpoint`，会回退到 `https://dashscope.aliyuncs.com/compatible-mode/v1`。插件会先请求 `<Base URL>/models` 验证 Key，验证通过后才保存登录。
+```text
+https://<workspaceId>.cn-beijing.maas.aliyuncs.com
+```
+
+再得到两个兼容地址：
+
+- OpenAI 兼容：`https://<workspaceId>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`
+- Anthropic 兼容：`https://<workspaceId>.cn-beijing.maas.aliyuncs.com/apps/anthropic`
+
+如果 API Key 或工作空间返回了 `endpoint`，会优先使用返回值。只有完全无法确定工作空间时，才回退到 `https://dashscope.aliyuncs.com/compatible-mode/v1`。
+
+保存登录前，插件会请求 `<Base URL>/models` 验证 Key 和工作空间是否匹配。
 
 ## 免费额度和模型
 
-登录后，Magpie 的用量卡片会显示：
+额度来自 `bl usage free --all --output json`。CLI 返回的字段是 `quotaInitTotal`（总量）、`quotaTotal`（剩余）、`quotaStatus` 和 `quotaValidityPeriod`；插件同时兼容 `total` / `remaining` 等写法。只有同时满足以下条件的模型才会放进 Magpie：
 
-- 有额度的免费模型数量
-- 已用尽或已过期的模型数量
-- 每个模型的剩余额度、总量和到期日期
-- 是否开启了“免费额度用完即停”
+- `quotaStatus` 为 `VALID`
+- 剩余额度大于 0
+- 未过期（`expires` / `quotaValidityPeriod`）
+- 属于对话模型
 
-模型列表只展示**已确认剩余额度大于 0**、且属于文本/对话类的模型。以下模型都不会进入列表：
+以下模型会被过滤：
 
-- 已用尽、已过期、已停用或状态为无额度的模型
-- 无法从接口确认剩余额度、或只提供总量但没有剩余量的模型
-- 图像、视频、语音、Embedding、Rerank 和 OCR 等非对话模型
-- 专用接口模型：`*-realtime`（实时语音/多模态会话）走 WebSocket 协议，`qwen-mt-uni`（翻译）需要 `input.target_lang` 等专用参数，`decision-model` 不能通过 `/chat/completions` 调用，放进列表会直接调用失败
+- 已用尽、已过期、已停用或状态不是 `VALID` 的模型
+- 无法确认剩余额度的模型
+- 图像生成、视频生成、语音、Embedding、Rerank 和 OCR 等非对话模型（`qwen3-vl` 这类视觉理解模型仍会保留）
+- `*-realtime`：实时语音/多模态会话走 WebSocket
+- `qwen-mt-uni`：翻译模型需要专用参数
+- `decision-model`：不能通过 `/chat/completions` 调用
 
-额度卡片里的“有额度”数量只统计能对话的模型，因此和模型列表的数量始终一致。
+额度卡片和模型列表使用同一套过滤与去重逻辑，所以“有额度”数量和模型数量一致。同一个模型出现多行额度时只计一次，并优先采用仍有余额的那一行。
 
-额度查询失败或未登录时，模型列表会直接为空，不会沿用上一次的旧列表。免费额度数据来自百炼控制台的 `queryFreeTierQuotaAsyn` 接口：插件会分别提交“文本”和“多模态”两类查询，拿到 `taskId` 后轮询到结果返回为止。状态不是 `VALID`、剩余额度为 0 或无法确认剩余额度的模型都会被过滤。
+模型元数据（上下文长度等）通过 `<Base URL>/models` 读取。该接口每页最多 100 条，插件使用 `limit=100` 和 `after=<last_id>` 游标逐页读取，直到 `has_more` 为 `false`，最多 10 页。
 
-模型元数据（上下文长度等）通过 `<Base URL>/models` 获取，该接口每页最多 100 条，插件会用 `limit=100` 加 `after=<last_id>` 游标逐页读取，直到 `has_more` 为 `false`，最多 10 页。
+登录失效或额度查询失败时，模型列表返回空，不会沿用上一次的旧列表。
 
-## Cookie 保活
+## 排查
 
-百炼控制台没有公开的 OAuth refresh token，登录态是 `account.aliyun.com` 在登录时下发的一组会话 Cookie，服务端按“最后一次活动时间”滑动计算过期。插件因此提供两种尽力而为的机制：
+设置环境变量后重启 Magpie，可在标准错误输出中看到错误原因（不会打印完整 Key、Cookie 或 token）：
 
-- **保活循环**：默认开启，每 5 分钟用当前 Cookie 调用一次控制台的轻量接口 `zeldaEasy.bailian-commerce.freeTrial.queryFreeTierInterceptStatus`（约 400 字节响应），让会话在闲置时也被视为活跃。可以在插件设置里用“保活 Cookie”开关关闭。
-- **刷新重试**：每 30 分钟访问一次免费额度页面，合并响应里的 `Set-Cookie`；接口返回登录失效时，会先刷新 Cookie 再重试一次。
+```powershell
+$env:MAGPIE_BAILIAN_DEBUG = "1"
+```
 
-实测控制台接口不会下发新的登录票据，所以保活只能延长“闲置过期”，不能突破票据的绝对有效期。保活失败时插件只记录日志（`MAGPIE_BAILIAN_DEBUG=1` 时可见），不会改动已保存的登录信息。
+也可以在终端直接检查 CLI 状态：
 
-票据真正过期后，Magpie 会提示重新登录。此时重复上面的登录步骤，粘贴新的 Cookie 即可。
+```powershell
+bl auth status --output json
+bl usage free --all --output json
+```
 
 ## 注意
 
 - 免费额度仅限中国内地（`cn-beijing`）区域。
 - 免费额度和模型可用性由阿里云控制，可能随时调整。
-- 插件只把请求发往当前工作空间的 Base URL 同源地址，避免把 API Key 发送到其他域名。
-- 如果控制台接口变更，插件可能需要更新。
-- 排查额度或模型获取失败时，可设置环境变量 `MAGPIE_BAILIAN_DEBUG=1` 启动 Magpie，插件会在标准错误输出里打印错误原因（不会包含 Cookie 或完整 Key）。
-
-也可以在终端直接登录：
-
-```powershell
-magpie plugin login bailian
-```
+- 插件只把模型请求发往当前工作空间的 Base URL 同源地址，避免 API Key 被发送到其他域名。
+- 登录凭据保存在 CLI 的配置目录中，不要把 `~/.bailian` 或 `BAILIAN_CONFIG_DIR` 指向的目录提交进仓库。
+- 如果 CLI 接口变更，插件可能需要更新。

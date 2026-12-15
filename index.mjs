@@ -1,43 +1,34 @@
-import { createHash, randomUUID } from "node:crypto"
+import { createHash } from "node:crypto"
+import { spawn } from "node:child_process"
+import { access, readFile } from "node:fs/promises"
+import path from "node:path"
 
 const PROVIDER = "bailian"
 const PROVIDER_NAME = "阿里百炼"
 const SDK = "@ai-sdk/openai-compatible"
 const ICON =
   "data:image/png;base64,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"
-const CONSOLE_ORIGIN = "https://bailian.console.aliyun.com"
-const CONSOLE_FREE_URL = `${CONSOLE_ORIGIN}/cn-beijing/costing-balance/free-quota`
-const CONSOLE_KEY_URL = `${CONSOLE_ORIGIN}/cn-beijing/model/settings/api-key`
-const GATEWAY = "https://bailian-cs.console.aliyun.com/data/api.json"
 const DEFAULT_ENDPOINT = "dashscope.aliyuncs.com"
 const DEFAULT_BASE_URL = `https://${DEFAULT_ENDPOINT}/compatible-mode/v1`
 const LIST_KEYS_API = "zeldaEasy.bailian-dash-workspace.api-key.listApiKeys4Agent"
 const GET_KEY_API = "zeldaEasy.bailian-dash-workspace.api-key.getApiKey4Agent"
-const LIST_WORKSPACES_API = "zeldaEasy.bailian-dash-workspace.space.listWorkspaces4Agent"
-const FREE_QUOTA_API = "zeldaEasy.bailian-commerce.freeTrial.queryFreeTierQuotaAsyn"
-const KEEPALIVE_API = "zeldaEasy.bailian-commerce.freeTrial.queryFreeTierInterceptStatus"
-const QUOTA_MODEL_TYPES = [
-  { type: "Text", label: "文本" },
-  { type: "Multimodal", label: "多模态" },
-]
-const QUOTA_POLL_INTERVAL = 500
-const QUOTA_POLL_TIMEOUT = 12_000
+const CLI_LIST_KEYS_API = LIST_KEYS_API
+const CLI_GET_KEY_API = GET_KEY_API
+const CLI_PACKAGE = "bailian-cli@2.22.0"
+const CLI_VERSION = "2.22.0"
+const CLI_TIMEOUT = 120_000
+const CLI_LOGIN_TIMEOUT = 10 * 60 * 1000
+const CLI_LOGIN_URL_TIMEOUT = 90_000
+const CLI_LOGIN_WAIT_TIMEOUT = 180_000
+const LOGIN_SETTLE_GRACE = 3_000
 const TIMEOUT = 20_000
-const MAX_BODY = 2 * 1024 * 1024
-const MAX_COOKIE = 64 * 1024
 const KEYS_TTL = 5 * 60 * 1000
 const QUOTA_TTL = 60 * 1000
-const COOKIE_CHECK_INTERVAL = 30 * 60 * 1000
-const KEEPALIVE_INTERVAL = 5 * 60 * 1000
-const KEEPALIVE_FIRST_DELAY = 60 * 1000
 const PAGE_SIZE = 100
-const MAX_PAGES = 20
+const MAX_PAGES = 100
 const CATALOG_PAGE_SIZE = 100
 const CATALOG_MAX_PAGES = 10
 const MAX_USAGE_ROWS = 20
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
 
 const LOGIN_CODES = new Set([
   "ConsoleNeedLogin",
@@ -59,7 +50,7 @@ class BailianError extends Error {
   }
 }
 
-function expired(message = "Cookie 已过期，请重新登录百炼控制台后粘贴新的 Cookie") {
+function expired(message = "百炼登录已过期，请重新登录（bl auth login --oauth）") {
   return Object.assign(new Error(message), { signIn: "expired" })
 }
 
@@ -78,23 +69,6 @@ function clamp(value, min = 0, max = 100) {
 
 function digest(value) {
   return createHash("sha256").update(String(value)).digest("hex")
-}
-
-function cleanCookie(raw) {
-  let value = typeof raw === "string" ? raw.trim() : ""
-  if (/^cookie\s*:/i.test(value)) value = value.replace(/^cookie\s*:/i, "").trim()
-  if (!value) throw new BailianError("请粘贴已登录百炼控制台的 Cookie 请求头")
-  if (!value.includes("=")) throw new BailianError("Cookie 格式无效：应包含 name=value")
-  if (new TextEncoder().encode(value).byteLength > MAX_COOKIE) {
-    throw new BailianError("Cookie 内容过大")
-  }
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i)
-    if (code < 0x20 || code > 0x7e) {
-      throw new BailianError("Cookie 必须是单行可打印 ASCII，不能包含换行或控制字符")
-    }
-  }
-  return value
 }
 
 function cleanKey(raw) {
@@ -127,6 +101,187 @@ function combineSignals(signal) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout
 }
 
+function cliError(message, options = {}) {
+  return Object.assign(new BailianError(message, options), {
+    code: options.code,
+    signIn: options.signIn,
+    hint: options.hint,
+  })
+}
+
+function bailianHome() {
+  if (process.env.BAILIAN_CONFIG_DIR) return process.env.BAILIAN_CONFIG_DIR
+  const home = process.env.USERPROFILE || process.env.HOME || ""
+  return home ? path.join(home, ".bailian") : ""
+}
+
+function isCliMissing(error) {
+  return Boolean(error) && error.code === "ENOENT"
+}
+
+function splitCliCommand(value) {
+  const raw = text(value)
+  if (!raw) return null
+  if (/\.(?:mjs|cjs|js)$/i.test(raw)) {
+    return { file: process.execPath, args: [raw] }
+  }
+  return { file: raw, args: [] }
+}
+
+async function fileExists(file) {
+  try {
+    await access(file)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function whichCommand(command, extraDirs = []) {
+  const raw = text(command)
+  if (!raw) return ""
+  if (/[\\/]/.test(raw)) return (await fileExists(raw)) ? raw : ""
+
+  const dirs = [...extraDirs, ...String(process.env.PATH ?? "").split(path.delimiter)]
+  const extensions = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""]
+  for (const dir of dirs) {
+    if (!dir) continue
+    for (const extension of extensions) {
+      const candidate = path.join(dir, `${raw}${extension}`)
+      if (await fileExists(candidate)) return candidate
+    }
+  }
+  return ""
+}
+
+async function cliScriptFromShim(file) {
+  if (process.platform !== "win32" || !/\.(?:cmd|bat)$/i.test(file)) return ""
+  let raw
+  try {
+    raw = await readFile(file, "utf8")
+  } catch {
+    return ""
+  }
+  const base = path.dirname(file)
+  for (const match of raw.matchAll(/"?%~dp0([^"\r\n]+?\.(?:mjs|cjs|js))"?/gi)) {
+    const relative = match[1].replace(/^[\\/]+/, "").replace(/[\\/]+/g, path.sep)
+    const candidate = path.resolve(base, relative)
+    if (await fileExists(candidate)) return candidate
+  }
+  return ""
+}
+
+async function resolveCliCommand(command) {
+  const file = text(command?.file)
+  const args = Array.isArray(command?.args) ? command.args : []
+  if (!file) return command
+  if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(file)) {
+    const script = await cliScriptFromShim(file)
+    if (script) return { file: process.execPath, args: [script, ...args] }
+  }
+  return { file, args }
+}
+
+async function runProcess(command, args, options = {}) {
+  const timeout = Number.isFinite(options.timeout) ? options.timeout : CLI_TIMEOUT
+  const { signal, input } = options
+  const located = /[\\/]/.test(command) ? command : (await whichCommand(command)) || command
+  const invocation = await resolveCliCommand({ file: located, args })
+  return new Promise((resolve, reject) => {
+    let child
+    try {
+      child = spawn(invocation.file, invocation.args, {
+        cwd: options.cwd,
+        env: options.env ?? process.env,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      })
+    } catch (error) {
+      reject(error)
+      return
+    }
+    const stdout = []
+    const stderr = []
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener?.("abort", onAbort)
+      fn(value)
+    }
+    const kill = () => {
+      try {
+        child.kill("SIGKILL")
+      } catch {
+        // The process may have exited already.
+      }
+    }
+    const onAbort = () => {
+      kill()
+      finish(reject, Object.assign(new Error("请求已取消"), { name: "AbortError" }))
+    }
+    const timer = setTimeout(() => {
+      kill()
+      finish(
+        reject,
+        cliError(`百炼 CLI 执行超时（${Math.round(timeout / 1000)} 秒）`, { code: "cli-timeout" }),
+      )
+    }, timeout)
+    timer.unref?.()
+    child.stdout?.on("data", (chunk) => stdout.push(chunk))
+    child.stderr?.on("data", (chunk) => stderr.push(chunk))
+    child.on("error", (error) => finish(reject, error))
+    child.on("close", (code) => {
+      finish(resolve, {
+        code: code ?? 0,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
+      })
+    })
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+    if (input != null) child.stdin?.end(input)
+    else child.stdin?.end()
+  })
+}
+
+function parseCliJson(output) {
+  const raw = String(output ?? "").trim()
+  if (!raw) return null
+  try {
+    return JSON.parse(raw)
+  } catch {
+    // The CLI may print a banner before the payload.
+  }
+  const start = raw.indexOf("{")
+  const end = raw.lastIndexOf("}")
+  if (start < 0 || end <= start) return null
+  try {
+    return JSON.parse(raw.slice(start, end + 1))
+  } catch {
+    return null
+  }
+}
+
+function cliFailure(output) {
+  const json = parseCliJson(output)
+  const error = json?.error
+  if (!error || typeof error !== "object") return null
+  const code = text(error.code)
+  const message = text(error.message) || "百炼 CLI 执行失败"
+  const hint = text(error.hint)
+  const loggedOut = /No console access token|not authenticated|Not authenticated|sign in again/i.test(message)
+  return cliError(message, {
+    code: loggedOut ? "cli-not-logged-in" : code ? `cli-${code}` : "cli-failed",
+    hint,
+    ...(loggedOut ? { signIn: "expired" } : {}),
+  })
+}
+
 function sleep(milliseconds, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -145,97 +300,6 @@ function sleep(milliseconds, signal) {
   })
 }
 
-async function limitedText(response) {
-  if (!response.body) return ""
-  const reader = response.body.getReader()
-  const chunks = []
-  let size = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      size += value.byteLength
-      if (size > MAX_BODY) {
-        await reader.cancel().catch(() => {})
-        throw new BailianError("百炼返回的响应过大")
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  const bytes = new Uint8Array(size)
-  let at = 0
-  for (const chunk of chunks) {
-    bytes.set(chunk, at)
-    at += chunk.byteLength
-  }
-  return new TextDecoder().decode(bytes)
-}
-
-function setCookieHeaders(headers) {
-  if (typeof headers.getSetCookie === "function") return headers.getSetCookie()
-  const joined = headers.get("set-cookie") ?? ""
-  if (!joined) return []
-  return joined.split(/,(?=\s*[^;,\s]+=)/).map((value) => value.trim()).filter(Boolean)
-}
-
-function cookiePairs(header) {
-  const pairs = new Map()
-  for (const part of header.split(";")) {
-    const item = part.trim()
-    const at = item.indexOf("=")
-    if (at <= 0) continue
-    const name = item.slice(0, at).trim()
-    const value = item.slice(at + 1).trim()
-    if (!name || /[\u0000-\u001f\u007f]/.test(name + value)) continue
-    pairs.set(name, value)
-  }
-  return pairs
-}
-
-function mergedCookie(header, replies, responseHost) {
-  const pairs = cookiePairs(header)
-  for (const reply of replies) {
-    const first = reply.split(";", 1)[0]
-    const at = first.indexOf("=")
-    if (at <= 0) continue
-    const name = first.slice(0, at).trim()
-    const value = first.slice(at + 1).trim()
-    if (!name || /[\u0000-\u001f\u007f]/.test(name + value)) continue
-
-    const attrs = Object.fromEntries(
-      reply
-        .split(";")
-        .slice(1)
-        .map((part) => part.trim().split("=", 2))
-        .filter(([key]) => key)
-        .map(([key, attr = ""]) => [key.toLowerCase(), attr]),
-    )
-    const domain = (attrs.domain ?? "").replace(/^\./, "").toLowerCase()
-    if (
-      domain &&
-      responseHost !== domain &&
-      !responseHost.endsWith("." + domain) &&
-      !domain.endsWith("." + responseHost)
-    ) {
-      continue
-    }
-    const gone = attrs["max-age"] === "0" || (attrs.expires && Date.parse(attrs.expires) <= Date.now())
-    if (gone) pairs.delete(name)
-    else pairs.set(name, value)
-  }
-  const value = [...pairs].map(([name, item]) => `${name}=${item}`).join("; ")
-  if (new TextEncoder().encode(value).byteLength > MAX_COOKIE) {
-    throw new BailianError("百炼更新后的 Cookie 过大")
-  }
-  return value
-}
-
-function looksLikeLoginPage(body) {
-  const value = String(body ?? "")
-  return /login\.aliyun\.com|passport\.aliyun\.com|account\.aliyun\.com\/login|<title>[^<]*登录/i.test(value)
-}
 
 function isLoginCode(value) {
   const code = text(value)
@@ -245,37 +309,26 @@ function isLoginCode(value) {
 function isLoginError(error) {
   if (!error) return false
   if (error.signIn === "expired") return true
+  if (error.code === "cli-not-logged-in") return true
   if (error.status === 401 || error.status === 403) return true
   if (isLoginCode(error.code)) return true
+  if (error.code === "cli-timeout" || error.code === "cli-not-found" || error.code === "cli-install-failed") {
+    return false
+  }
   return /登录|login|not logged|未登录|session expired/i.test(String(error.message ?? ""))
 }
 
-function messageOf(json, fallback = "请求失败") {
-  const values = [
-    json?.message,
-    json?.msg,
-    json?.errorMsg,
-    json?.error?.message,
-    json?.data?.message,
-    json?.data?.msg,
-    json?.data?.errorMsg,
-    json?.data?.error?.message,
-    typeof json?.error === "string" ? json.error : "",
-  ]
-  return values.find((value) => typeof value === "string" && value.trim()) || fallback
-}
-
-function codeOf(json) {
-  const value =
-    json?.errorCode ??
-    json?.code ??
-    json?.data?.errorCode ??
-    json?.data?.code ??
-    json?.data?.dataV2?.data?.errorCode ??
-    json?.data?.dataV2?.data?.code ??
-    json?.data?.DataV2?.data?.errorCode ??
-    json?.data?.DataV2?.data?.code
-  return value == null || value === "" ? "" : String(value)
+function hasConsoleAuth(status) {
+  if (!status || typeof status !== "object") return false
+  const methods = status.methods
+  if (methods && typeof methods === "object") {
+    return methods.console === true
+  }
+  if (status.console === true) return true
+  if (status.console && typeof status.console === "object") return true
+  if (status.aliyun_oauth?.console_enabled === true) return true
+  if (status.console_enabled === true) return true
+  return status.authenticated === true
 }
 
 function dataV2Of(json) {
@@ -288,34 +341,6 @@ function dataV2Of(json) {
   )
 }
 
-function gatewayFailure(json) {
-  const dataV2 = dataV2Of(json)
-  const ret = dataV2?.ret
-  if (Array.isArray(ret) && ret.length) {
-    const first = String(ret[0] ?? "")
-    if (!first.startsWith("SUCCESS")) {
-      const code = first.split("::")[0] || first
-      const message = text(ret[1]) || first || "百炼网关返回了失败状态"
-      if (isLoginCode(code) || isLoginCode(first) || /登录|login/i.test(message)) {
-        return expired()
-      }
-      return new BailianError(message, { code, body: json })
-    }
-  }
-
-  const payload = dataV2?.data ?? json?.data?.data ?? json?.data ?? json
-  const code = codeOf(json) || codeOf(payload)
-  const okCode = !code || code === "200" || code === "SUCCESS" || code === "success"
-  if (code && !okCode) {
-    if (isLoginCode(code)) return expired()
-    return new BailianError(messageOf(payload, code), { code, body: json })
-  }
-  if (payload?.success === false) {
-    if (isLoginCode(payload.errorCode) || isLoginCode(payload.code)) return expired()
-    return new BailianError(messageOf(payload, "百炼网关返回了失败状态"), { code, body: json })
-  }
-  return null
-}
 
 function businessPayload(json) {
   const dataV2 = dataV2Of(json)
@@ -366,29 +391,6 @@ function findNumber(root, keys) {
   return found
 }
 
-function findBoolean(root, keys) {
-  let found = null
-  walk(root, (node) => {
-    if (found != null || !node || typeof node !== "object" || Array.isArray(node)) return
-    for (const key of keys) {
-      const value = node[key]
-      if (typeof value === "boolean") {
-        found = value
-        return
-      }
-      const label = text(value).toLowerCase()
-      if (label === "true" || label === "enabled" || label === "on") {
-        found = true
-        return
-      }
-      if (label === "false" || label === "disabled" || label === "off") {
-        found = false
-        return
-      }
-    }
-  })
-  return found
-}
 
 function firstText(node, keys) {
   for (const key of keys) {
@@ -397,14 +399,6 @@ function firstText(node, keys) {
     if (value) return value
   }
   return ""
-}
-
-function firstNumber(node, keys) {
-  for (const key of keys) {
-    const value = finite(node?.[key])
-    if (value != null) return value
-  }
-  return null
 }
 
 function firstDateText(node, keys) {
@@ -448,50 +442,15 @@ function keyItems(payload) {
   return Array.isArray(array) ? array : []
 }
 
-function workspaceItems(payload) {
-  const array = findArray(payload, (items) =>
-    items.some(
-      (item) =>
-        item &&
-        typeof item === "object" &&
-        (item.workspaceId != null || item.spaceId != null || item.endpoint != null || item.workspaceName != null),
-    ),
-  )
-  return Array.isArray(array) ? array : []
-}
 
-function quotaItems(payload) {
-  const nested = payload?.freeTierQuotas ?? payload?.data?.freeTierQuotas
-  if (Array.isArray(nested)) return nested
-
-  const array = findArray(payload, (items) => {
-    if (!items.length) return false
-    return items.some(
-      (item) =>
-        item &&
-        typeof item === "object" &&
-        (item.modelCode != null ||
-          item.modelName != null ||
-          item.model != null ||
-          item.modelId != null ||
-          item.freeTierQuotas != null),
-    )
-  })
-  if (Array.isArray(array)) return array
-
-  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-    const entries = Object.entries(payload).filter(([, value]) => value && typeof value === "object" && !Array.isArray(value))
-    if (entries.length && entries.some(([name]) => /qwen|glm|kimi|deepseek|model/i.test(name))) {
-      return entries.map(([name, value]) => ({ modelCode: name, ...value }))
-    }
-  }
-  return []
-}
 
 function mapKey(item) {
   const ext = parseJsonObject(item?.extData)
   const id = String(
     item?.apikeyId ?? item?.apiKeyId ?? item?.keyId ?? item?.id ?? item?.tokenId ?? "",
+  )
+  const workspaceId = String(
+    item?.workspaceId ?? item?.workspace_id ?? item?.workspaceID ?? ext.workspaceId ?? "",
   )
   const key = text(item?.apiKeyValue ?? item?.apiKey ?? item?.token ?? item?.key)
   return {
@@ -500,9 +459,7 @@ function mapKey(item) {
     masked: isMaskedKey(key),
     maskedKey: maskKey(text(item?.apiKeyMask ?? item?.maskedKey ?? key)),
     description: firstText(item, ["description", "desc", "name"]),
-    workspaceId: String(
-      item?.workspaceId ?? item?.workspace_id ?? item?.workspaceID ?? ext.workspaceId ?? "",
-    ),
+    workspaceId,
     workspaceName: text(
       ext.workspaceName ?? item?.workspaceName ?? item?.workspace_name ?? item?.workspaceNmae,
     ),
@@ -516,19 +473,37 @@ function mapKey(item) {
       item?.blocked === 1 ||
       item?.blocked === "1" ||
       item?.blocked === "Blocked",
-    endpoint: firstText(item, ["endpoint", "workspaceEndpoint", "dashscopeEndpoint", "apiEndpoint"]) || text(ext.endpoint),
+    endpoint:
+      firstText(item, ["endpoint", "workspaceEndpoint", "dashscopeEndpoint", "apiEndpoint"]) ||
+      text(ext.endpoint) ||
+      endpointFromWorkspaceId(workspaceId),
   }
 }
 
 function mapWorkspace(item) {
+  const workspaceId = String(
+    item?.workspaceId ?? item?.workspace_id ?? item?.spaceId ?? item?.id ?? "",
+  )
+  const endpoint =
+    firstText(item, [
+      "endpoint",
+      "workspaceEndpoint",
+      "dashscopeEndpoint",
+      "apiEndpoint",
+      "compatibleEndpoint",
+    ]) || endpointFromWorkspaceId(workspaceId)
   return {
-    workspaceId: String(item?.workspaceId ?? item?.workspace_id ?? item?.spaceId ?? item?.id ?? ""),
+    workspaceId,
     workspaceName: firstText(item, ["workspaceName", "name", "agentName"]),
-    endpoint:
-      firstText(item, ["endpoint", "workspaceEndpoint", "dashscopeEndpoint", "apiEndpoint", "compatibleEndpoint"]) ||
-      "",
+    endpoint,
     tenantId: String(item?.tenantId ?? ""),
   }
+}
+
+function endpointFromWorkspaceId(workspaceId) {
+  const id = text(workspaceId)
+  if (!/^[A-Za-z0-9_-]+$/.test(id)) return ""
+  return `${id}.cn-beijing.maas.aliyuncs.com`
 }
 
 function parseDate(value, now) {
@@ -604,200 +579,45 @@ function isAvailableRow(row, now) {
   return true
 }
 
-function quotaRows(payload, defaultType = "") {
-  const items = quotaItems(payload)
-  const rows = []
-  const seen = new Set()
-  for (const item of items) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue
-    const row = item
-    const nested =
-      [row.quota, row.usage, row.freeQuota, row.freeTier, row.balance, row.amount].find(
-        (value) => value && typeof value === "object" && !Array.isArray(value),
-      ) ?? null
-    const id =
-      firstText(row, ["model", "modelCode", "modelName", "modelId", "code", "name"]) ||
-      (row.model && typeof row.model === "object"
-        ? firstText(row.model, ["id", "modelCode", "modelName", "code", "name"])
-        : "") ||
-      (row.modelInfo && typeof row.modelInfo === "object"
-        ? firstText(row.modelInfo, ["id", "modelCode", "modelName", "code", "name"])
-        : "")
-    if (!id || id === "__proto__" || seen.has(id)) continue
-    seen.add(id)
-    const total =
-      firstNumber(row, [
-        "totalQuota",
-        "total",
-        "quota",
-        "totalTokens",
-        "totalAmount",
-        "totalCount",
-        "totalNum",
-        "freeQuota",
-        "freeQuotaTotal",
-        "totalFreeQuota",
-      ]) ??
-      firstNumber(nested, [
-        "totalQuota",
-        "total",
-        "quota",
-        "totalTokens",
-        "totalAmount",
-        "totalCount",
-        "totalNum",
-        "quotaTotal",
-        "quotaInitTotal",
-        "limit",
-        "capacity",
-      ])
-    const used =
-      firstNumber(row, [
-        "usedQuota",
-        "used",
-        "usedTokens",
-        "usedAmount",
-        "usedCount",
-        "usedNum",
-        "quotaUsed",
-        "consumed",
-        "consumedQuota",
-        "usage",
-        "usageQuota",
-      ]) ??
-      firstNumber(nested, [
-        "usedQuota",
-        "used",
-        "usedTokens",
-        "usedAmount",
-        "usedCount",
-        "usedNum",
-        "quotaUsed",
-        "consumed",
-        "consumedQuota",
-        "usage",
-        "usageQuota",
-      ])
-    const remaining =
-      firstNumber(row, [
-        "remainingQuota",
-        "remaining",
-        "remain",
-        "quotaTotal",
-        "leftQuota",
-        "left",
-        "remainingTokens",
-        "remainQuota",
-        "surplusQuota",
-        "balance",
-        "availableQuota",
-        "available",
-        "availableAmount",
-        "availableTokens",
-        "quotaRemaining",
-        "remainAmount",
-        "remainTokens",
-        "leftAmount",
-        "leftTokens",
-        "freeQuotaRemaining",
-        "remainingAmount",
-        "remainingCount",
-        "remainCount",
-        "leftCount",
-        "surplus",
-        "surplusAmount",
-      ]) ??
-      firstNumber(nested, [
-        "remainingQuota",
-        "remaining",
-        "remain",
-        "leftQuota",
-        "left",
-        "remainingTokens",
-        "remainQuota",
-        "surplusQuota",
-        "balance",
-        "availableQuota",
-        "available",
-        "availableAmount",
-        "availableTokens",
-        "quotaRemaining",
-        "remainAmount",
-        "remainTokens",
-        "leftAmount",
-        "leftTokens",
-        "freeQuotaRemaining",
-        "remainingAmount",
-        "remainingCount",
-        "remainCount",
-        "leftCount",
-        "surplus",
-        "surplusAmount",
-      ])
-    rows.push({
-      modelCode: id,
-      modelType:
-        firstText(row, ["modelType", "type", "category", "modelCategory", "modelTypeName"]) ||
-        defaultType,
-      total,
-      used,
-      remaining,
-      expiresAt: firstDateText(row, [
-        "quotaValidityPeriod",
-        "expireTime",
-        "expiresAt",
-        "endTime",
-        "expirationTime",
-        "expireDate",
-        "endDate",
-        "expireAt",
-        "deadline",
-        "validUntil",
-        "validTo",
-        "gmtExpire",
-      ]),
-      status: firstText(row, ["quotaStatus", "status", "state", "statusName", "statusDesc", "freeTierStatus"]),
-      freeTierOnly:
-        row.freeTierOnly === true
-          ? "true"
-          : row.freeTierOnly === false
-            ? "false"
-            : firstText(row, ["freeTierOnly", "freeTierOnlyStatus", "stopWhenExhausted", "quotaStop"]),
-    })
+function isChatModel(row) {
+  const type = text(row.modelType).toLowerCase()
+  const id = text(row.modelCode)
+  if (/^(audio|embedding|rerank|image|video)$/.test(type)) return false
+  if (
+    /audio|embedding|rerank|ocr|image|video|speech|tts|asr|wanx|wan2|flux|kolors|stable-diffusion|t2i|t2v|i2v|sora|cogvideo|emoji/i.test(
+      id,
+    )
+  ) {
+    return false
   }
-  return rows
+  if (/-realtime$/i.test(id)) return false
+  if (/^(qwen-mt-uni|decision-model)$/i.test(id)) return false
+  return true
 }
 
-function quotaSummary(payload) {
-  const overview = payload?.freeTierQuotaOverview ?? payload?.data?.freeTierQuotaOverview
-  if (overview && typeof overview === "object") {
-    const withQuota =
-      finite(overview.modelsWithQuotaAbove50Percent) != null ||
-      finite(overview.modelsWithQuotaBetween20And50Percent) != null ||
-      finite(overview.modelsWithQuotaBetween0And20Percent) != null
-        ? (finite(overview.modelsWithQuotaAbove50Percent) ?? 0) +
-          (finite(overview.modelsWithQuotaBetween20And50Percent) ?? 0) +
-          (finite(overview.modelsWithQuotaBetween0And20Percent) ?? 0)
-        : null
-    return {
-      totalModels: withQuota,
-      exhaustedModels: finite(overview.modelsWithZeroQuota),
-      over50: finite(overview.modelsWithQuotaAbove50Percent),
-      over80: finite(overview.modelsWithQuotaBetween0And20Percent),
+function chatRows(rows, now = Date.now()) {
+  const unique = new Map()
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== "object") continue
+    const id = text(row.modelCode)
+    if (!id || !isChatModel(row)) continue
+    const current = unique.get(id)
+    if (!current) {
+      unique.set(id, row)
+      continue
+    }
+    const currentAvailable = isAvailableRow(current, now) ? 1 : 0
+    const nextAvailable = isAvailableRow(row, now) ? 1 : 0
+    const currentRemaining = rowRemaining(current) ?? -1
+    const nextRemaining = rowRemaining(row) ?? -1
+    if (
+      nextAvailable > currentAvailable ||
+      (nextAvailable === currentAvailable && nextRemaining > currentRemaining)
+    ) {
+      unique.set(id, row)
     }
   }
-  return {
-    totalModels: findNumber(payload, ["totalModels", "freeModelCount", "totalModelCount"]),
-    exhaustedModels: findNumber(payload, [
-      "exhaustedModels",
-      "expiredModels",
-      "usedUpModels",
-      "exhaustedModelCount",
-      "exhaustedCount",
-    ]),
-    over50: findNumber(payload, ["over50", "over50Models", "usageOver50Count"]),
-    over80: findNumber(payload, ["over80", "over80Models", "usageOver80Count"]),
-  }
+  return [...unique.values()]
 }
 
 function endpointOrigin(endpoint) {
@@ -905,7 +725,11 @@ function makeModel(id, row, baseURL, catalog) {
 
 function failureMessage(error) {
   if (error?.name === "AbortError") return "请求已取消"
-  if (isLoginError(error)) return "Cookie 已过期，请重新登录百炼控制台后粘贴新的 Cookie"
+  const message = text(error?.message)
+  if (message && /^请打开链接完成百炼登录/.test(message)) return message
+  if (isLoginError(error)) return message || "百炼登录已过期，请重新运行 bl auth login --oauth"
+  if (message) return message
+  if (text(error?.hint)) return error.hint
   return text(error?.message) || "请求失败"
 }
 
@@ -922,493 +746,352 @@ function accountLabel(key, workspaceName) {
 export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const fetchImpl = typeof options.fetch === "function" ? options.fetch : (...args) => globalThis.fetch(...args)
   const now = typeof options.now === "function" ? options.now : () => Date.now()
-  const keepaliveInterval = Number.isFinite(options.keepaliveInterval)
-    ? Math.max(1, options.keepaliveInterval)
-    : KEEPALIVE_INTERVAL
-  const keepaliveFirstDelay = Number.isFinite(options.keepaliveFirstDelay)
-    ? Math.max(0, options.keepaliveFirstDelay)
-    : KEEPALIVE_FIRST_DELAY
+  const homeDir = text(options.bailianHome) || bailianHome()
+  const cliCommand = text(options.cliCommand) || text(process.env.BAILIAN_CLI) || "bl"
+  const cliWorkdir = text(options.cliWorkdir) || undefined
   const keysCache = new Map()
   const workspacesCache = new Map()
   const quotaCache = new Map()
 
-  function cornerstoneParam(referer, extra = {}) {
-    return {
-      feTraceId: randomUUID(),
-      feURL: referer,
-      protocol: "V2",
-      console: "ONE_CONSOLE",
-      productCode: "sfm_bailian",
-      domain: "bailian.console.aliyun.com",
-      consoleSite: "domestic",
-      xsp_lang: "zh_CN",
-      ...extra,
-    }
+  const cliRunner = typeof options.runCli === "function" ? options.runCli : runProcess
+  const injectedRunner = typeof options.runCli === "function"
+  const spawnCli = typeof options.spawn === "function" ? options.spawn : spawn
+  const cli = { path: null }
+  const login = { child: null, url: "", pending: false, generation: 0 }
+
+  function cliEnv() {
+    const env = { ...process.env }
+    if (homeDir) env.BAILIAN_CONFIG_DIR = homeDir
+    return env
   }
 
-  async function gateway(api, data, cookie, signal, referer = CONSOLE_KEY_URL) {
-    const params = {
-      Api: api,
-      V: "1.0",
-      Data: {
-        ...data,
-        cornerstoneParam: cornerstoneParam(referer, data?.cornerstoneParam),
-      },
-    }
-    const body = new URLSearchParams({
-      params: JSON.stringify(params),
-      region: "cn-beijing",
+  async function runCli(args, runOptions = {}) {
+    const command = await cliPath()
+    const result = await cliRunner(command.file, [...command.args, ...args], {
+      cwd: cliWorkdir,
+      env: cliEnv(),
+      timeout: runOptions.timeout ?? CLI_TIMEOUT,
+      signal: runOptions.signal,
+      input: runOptions.input,
     })
-    const url = new URL(GATEWAY)
-    url.search = new URLSearchParams({
-      action: "BroadScopeAspnGateway",
-      product: "sfm_bailian",
-      api,
-      _v: "",
-    }).toString()
-
-    let response
-    try {
-      response = await fetchImpl(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          Cookie: cookie,
-          Origin: CONSOLE_ORIGIN,
-          Referer: referer,
-          Accept: "application/json, text/plain, */*",
-          "User-Agent": USER_AGENT,
-        },
-        body,
-        redirect: "manual",
-        signal: combineSignals(signal),
-      })
-    } catch (error) {
-      if (signal?.aborted || error?.name === "AbortError") throw error
-      throw new BailianError(`无法连接百炼控制台：${error?.message ?? error}`)
-    }
-
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = response.headers.get("location") ?? ""
-      if (/login|signin|account\.aliyun|passport/i.test(location)) throw expired()
-      throw new BailianError(`百炼控制台返回了重定向（HTTP ${response.status}）`, { status: response.status })
-    }
-    if (response.status === 401 || response.status === 403) throw expired()
-
-    const raw = await limitedText(response)
-    if (!raw.trim()) throw new BailianError(`百炼控制台返回了空响应（HTTP ${response.status}）`, { status: response.status })
-    if (raw.trimStart().startsWith("<")) {
-      if (looksLikeLoginPage(raw)) throw expired()
-      throw new BailianError("百炼控制台返回了 HTML 而不是 JSON", { status: response.status })
-    }
-    let json
-    try {
-      json = JSON.parse(raw)
-    } catch {
-      throw new BailianError("百炼控制台返回了无效 JSON", { status: response.status })
-    }
-    const failure = gatewayFailure(json)
+    const combined = `${result.stdout ?? ""}\n${result.stderr ?? ""}`
+    const failure = cliFailure(combined)
     if (failure) throw failure
-    if (!response.ok) {
-      throw new BailianError(messageOf(json, `百炼控制台 HTTP ${response.status}`), {
-        status: response.status,
-        body: json,
-      })
-    }
-    return businessPayload(json)
-  }
-
-  async function listKeys(cookie, signal) {
-    const items = []
-    const seen = new Set()
-    let total = null
-    for (let page = 1; page <= MAX_PAGES; page++) {
-      let payload
-      try {
-        payload = await gateway(
-          LIST_KEYS_API,
-          { reqDTO: { pageNo: page, pageSize: PAGE_SIZE } },
-          cookie,
-          signal,
-          CONSOLE_KEY_URL,
-        )
-      } catch (error) {
-        if (page > 1 || isLoginError(error)) throw error
-        payload = await gateway(
-          LIST_KEYS_API,
-          { pageNo: page, pageSize: PAGE_SIZE },
-          cookie,
-          signal,
-          CONSOLE_KEY_URL,
-        )
-      }
-      const batch = keyItems(payload)
-      if (!batch.length) break
-      let added = 0
-      for (const item of batch) {
-        const key = mapKey(item)
-        if (!key.id || seen.has(key.id)) continue
-        seen.add(key.id)
-        items.push(key)
-        added++
-      }
-      total ??= findNumber(payload, ["totalCount", "total"])
-      if (total != null && items.length >= total) break
-      if (!added) break
-    }
-    return items
-  }
-
-  async function listWorkspaces(cookie, signal) {
-    const payload = await gateway(
-      LIST_WORKSPACES_API,
-      {
-        pageNo: 1,
-        pageSize: 999,
-        cornerstoneParam: { switchAgent: undefined, switchUserType: 3 },
-      },
-      cookie,
-      signal,
-      CONSOLE_KEY_URL,
-    )
-    return workspaceItems(payload).map(mapWorkspace).filter((item) => item.workspaceId || item.endpoint)
-  }
-
-  async function getKeyDetail(cookie, keyId, signal) {
-    try {
-      for (const data of [
-        { reqDTO: { apiKeyId: keyId } },
-        { apiKeyId: keyId },
-        { reqDTO: { id: keyId } },
-        { id: keyId },
-      ]) {
-        const payload = await gateway(GET_KEY_API, data, cookie, signal, CONSOLE_KEY_URL)
-        const item = keyItems(payload)[0]
-        if (item) return mapKey(item)
-      }
-      return null
-    } catch (error) {
-      if (isLoginError(error)) throw error
-      return null
-    }
-  }
-
-  async function getKeys(cookie, signal, force = false) {
-    const cacheKey = digest(cookie)
-    const hit = keysCache.get(cacheKey)
-    if (!force && hit && now() - hit.at < KEYS_TTL) return hit.value
-    const value = await listKeys(cookie, signal)
-    keysCache.set(cacheKey, { at: now(), value })
-    return value
-  }
-
-  async function getWorkspaces(cookie, signal, force = false) {
-    const cacheKey = digest(cookie)
-    const hit = workspacesCache.get(cacheKey)
-    if (!force && hit && now() - hit.at < KEYS_TTL) return hit.value
-    const value = await listWorkspaces(cookie, signal)
-    workspacesCache.set(cacheKey, { at: now(), value })
-    return value
-  }
-
-  async function refreshCookie(auth, signal) {
-    const cookie = cleanCookie(auth?.metadata?.cookie)
-    let response
-    try {
-      response = await fetchImpl(CONSOLE_FREE_URL, {
-        method: "GET",
-        headers: {
-          Cookie: cookie,
-          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          "User-Agent": USER_AGENT,
-        },
-        redirect: "manual",
-        signal: combineSignals(signal),
-      })
-    } catch (error) {
-      if (signal?.aborted || error?.name === "AbortError") throw error
-      throw new BailianError(`无法连接百炼控制台：${error?.message ?? error}`)
-    }
-
-    const location = response.headers.get("location") ?? ""
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      if (/login|signin|account\.aliyun|passport/i.test(location)) throw expired()
-      throw new BailianError(`百炼控制台返回了重定向（HTTP ${response.status}）`, { status: response.status })
-    }
-    if (response.status === 401 || response.status === 403) throw expired()
-    if (!response.ok) {
-      throw new BailianError(`刷新 Cookie 失败（HTTP ${response.status}）`, { status: response.status })
-    }
-
-    const body = await limitedText(response)
-    if (looksLikeLoginPage(body)) throw expired()
-    const host = new URL(CONSOLE_FREE_URL).hostname
-    const next = mergedCookie(cookie, setCookieHeaders(response.headers), host)
-    return { cookie: next, changed: next !== cookie }
-  }
-
-  async function saveCookie(current, cookie) {
-    const checkedAt = new Date(now()).toISOString()
-    const changed = cookie !== current?.metadata?.cookie
-    const metadata = {
-      ...(current?.metadata ?? {}),
-      cookie,
-      cookieCheckedAt: checkedAt,
-      ...(changed ? { cookieUpdatedAt: checkedAt } : {}),
-    }
-    const next = { ...(current ?? {}), metadata }
-    const set = client?.auth?.set
-    if (typeof set !== "function") return next
-
-    const write = async (stored) => {
-      const base = stored && stored.type === "api" ? stored : current
-      if (base?.metadata?.cookie && base.metadata.cookie !== current?.metadata?.cookie) return
-      await set({
-        path: { id: PROVIDER },
-        body: {
-          ...base,
-          metadata: { ...(base?.metadata ?? {}), ...metadata },
-        },
-      })
-    }
-
-    try {
-      if (typeof client?.auth?.lock === "function") {
-        await client.auth.lock({ path: { id: PROVIDER } }, write)
-      } else {
-        await write(current)
-      }
-    } catch {
-      // A failed write must not make the request that already succeeded fail.
-    }
-    return next
-  }
-
-  async function maybeRefresh(auth, signal) {
-    if (!auth?.metadata?.cookie) throw expired()
-    const last = parseDate(auth.metadata.cookieCheckedAt ?? auth.metadata.cookieUpdatedAt, now()) ?? 0
-    if (now() - last < COOKIE_CHECK_INTERVAL) return auth
-    try {
-      const result = await refreshCookie(auth, signal)
-      return await saveCookie(auth, result.cookie)
-    } catch (error) {
-      if (isLoginError(error)) throw expired()
-      return auth
-    }
-  }
-
-  async function withCookie(auth, signal, fn) {
-    let current = await maybeRefresh(auth, signal)
-    try {
-      return { auth: current, value: await fn(current.metadata.cookie, current) }
-    } catch (error) {
-      if (!isLoginError(error)) throw error
-      let refreshed
-      try {
-        refreshed = await refreshCookie(current, signal)
-      } catch (refreshError) {
-        if (isLoginError(refreshError)) throw expired()
-        throw expired()
-      }
-      if (!refreshed.changed) throw expired()
-      current = await saveCookie(current, refreshed.cookie)
-      try {
-        return { auth: current, value: await fn(current.metadata.cookie, current) }
-      } catch (retryError) {
-        if (isLoginError(retryError)) throw expired()
-        throw retryError
-      }
-    }
-  }
-
-  const keepalive = {
-    timer: null,
-    running: false,
-    warned: false,
-    started: false,
-    lastAt: 0,
-    lastOk: null,
-    failures: 0,
-  }
-
-  function keepaliveEnabled() {
-    const option = magpie?.option ?? client?.magpie?.option
-    if (typeof option !== "function") return true
-    try {
-      return option(PROVIDER, "cookie_keepalive") !== false
-    } catch {
-      return true
-    }
-  }
-
-  async function keepaliveTick() {
-    if (keepalive.running || !keepaliveEnabled()) return
-    const lock = client?.auth?.lock
-    if (typeof lock !== "function") return
-    keepalive.running = true
-    try {
-      await lock({ path: { id: PROVIDER } }, async (stored) => {
-        const cookie = text(stored?.metadata?.cookie)
-        if (!cookie || stored?.type !== "api") {
-          keepalive.warned = false
-          return
-        }
-        try {
-          await gateway(KEEPALIVE_API, {}, cookie, undefined, CONSOLE_FREE_URL)
-          keepalive.lastOk = true
-          keepalive.failures = 0
-          keepalive.warned = false
-          debugLog("keepalive", "ok")
-        } catch (error) {
-          if (isLoginError(error)) {
-            keepalive.lastOk = false
-            if (!keepalive.warned) {
-              keepalive.warned = true
-              debugLog("keepalive", error)
-            }
-            return
-          }
-          keepalive.failures += 1
-          debugLog("keepalive", error)
-        }
-      })
-    } catch (error) {
-      debugLog("keepalive.lock", error)
-    } finally {
-      keepalive.lastAt = now()
-      keepalive.running = false
-    }
-  }
-
-  function scheduleKeepalive(delay = keepaliveInterval) {
-    if (keepalive.timer) return
-    keepalive.timer = setTimeout(() => {
-      keepalive.timer = null
-      void keepaliveTick().finally(() => scheduleKeepalive())
-    }, delay)
-    keepalive.timer.unref?.()
-  }
-
-  function startKeepalive() {
-    if (keepalive.started) return
-    keepalive.started = true
-    scheduleKeepalive(keepaliveFirstDelay)
-  }
-
-  startKeepalive()
-
-  async function queryQuotaTask(api, cookie, request, signal, referer = CONSOLE_FREE_URL) {
-    let payload
-    try {
-      payload = await gateway(
-        api,
-        { queryFreeTierQuotaRequest: request },
-        cookie,
-        signal,
-        referer,
+    if (result.code !== 0) {
+      throw cliError(
+        `百炼 CLI 执行失败（退出码 ${result.code}）：${text(result.stderr) || text(result.stdout) || "没有输出"}`,
+        { code: "cli-failed" },
       )
+    }
+    return result.stdout ?? ""
+  }
+
+  async function runCliJson(args, runOptions = {}) {
+    const output = await runCli([...args, "--output", "json"], runOptions)
+    const json = parseCliJson(output)
+    if (json == null) throw cliError("百炼 CLI 返回了无法解析的 JSON", { code: "cli-bad-json" })
+    return json
+  }
+
+  async function findCli() {
+    const base = splitCliCommand(cliCommand)
+    if (!base) return null
+    const located = base.args.length
+      ? base.file
+      : (await whichCommand(base.file, cliSearchDirs())) ||
+        (injectedRunner ? base.file : "")
+    if (!located) return null
+    const command = await resolveCliCommand({ file: located, args: base.args })
+    try {
+      const result = await cliRunner(command.file, [...command.args, "--version"], {
+        cwd: cliWorkdir,
+        env: cliEnv(),
+        timeout: 30_000,
+      })
+      if (result.code !== 0) return null
+      const version = text(result.stdout).match(/\d+\.\d+\.\d+/)?.[0] ?? ""
+      return { ...command, version }
     } catch (error) {
-      if (!isLoginError(error) && error?.body) {
-        const body = error.body
-        const ret = dataV2Of(body)?.ret
-        if (Array.isArray(ret) && ret.length) {
-          throw new BailianError(ret[0] ?? error.message, { code: ret[0], body })
-        }
-      }
+      if (isCliMissing(error) || error?.code === "cli-timeout") return null
       throw error
     }
-    return payload
   }
 
-  function taskIdOf(payload) {
-    const direct = text(payload?.taskId)
-    if (direct) return direct
-    return text(
-      payload?.data?.taskId ??
-        payload?.data?.data?.taskId ??
-        payload?.DataV2?.data?.data?.taskId,
+  function cliSearchDirs() {
+    const dirs = []
+    if (process.env.PNPM_HOME) dirs.push(process.env.PNPM_HOME)
+    if (process.env.LOCALAPPDATA) {
+      dirs.push(path.join(process.env.LOCALAPPDATA, "pnpm"))
+      dirs.push(path.join(process.env.LOCALAPPDATA, "pnpm", "bin"))
+    }
+    if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, "npm"))
+    if (process.env.BUN_INSTALL) dirs.push(path.join(process.env.BUN_INSTALL, "bin"))
+    return dirs
+  }
+
+  function installCandidates() {
+    const list = []
+    const add = (file, args) => {
+      if (file && !list.some((item) => item.file === file)) list.push({ file, args })
+    }
+    add("pnpm", ["add", "-g", CLI_PACKAGE])
+    add("npm", ["install", "-g", CLI_PACKAGE])
+    const bun = text(process.env.BUN_INSTALL) ? path.join(process.env.BUN_INSTALL, "bin", "bun") : ""
+    add(bun, ["add", "-g", CLI_PACKAGE])
+    return list
+  }
+
+  async function installCli() {
+    let last = ""
+    for (const candidate of installCandidates()) {
+      try {
+        const located = await whichCommand(candidate.file, cliSearchDirs())
+        if (!located) continue
+        const command = await resolveCliCommand({ file: located, args: candidate.args })
+        const result = await cliRunner(command.file, command.args, {
+          cwd: cliWorkdir,
+          env: cliEnv(),
+          timeout: CLI_TIMEOUT,
+        })
+        if (result.code === 0) return true
+        last = text(result.stderr) || text(result.stdout)
+      } catch (error) {
+        if (isCliMissing(error)) continue
+        last = error?.message ?? String(error)
+      }
+    }
+    throw cliError(
+      `没有找到 bailian CLI，自动安装也失败了${last ? `：${last}` : ""}。请先运行 npm install -g ${CLI_PACKAGE}`,
+      { code: "cli-install-failed" },
     )
   }
 
-  function pendingTaskId(payload) {
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return ""
-    const keys = Object.keys(payload).filter((key) => payload[key] != null && payload[key] !== "")
-    if (keys.length !== 1 || keys[0] !== "taskId") return ""
-    return taskIdOf(payload)
-  }
-
-  async function queryQuota(auth, signal) {
-    const quota = await withCookie(auth, signal, async (cookie) => {
-      return Promise.all(
-        QUOTA_MODEL_TYPES.map(async ({ type, label }) => {
-          const request = {
-            modelType: type,
-            needOverviewInfo: true,
-            needFreeTierOnlyStatus: true,
-            returnUnissuedModels: false,
-          }
-          let payload = await queryQuotaTask(FREE_QUOTA_API, cookie, request, signal)
-          let taskId = pendingTaskId(payload)
-          const started = Date.now()
-          while (taskId) {
-            if (Date.now() - started > QUOTA_POLL_TIMEOUT) {
-              throw new BailianError("查询免费额度超时，请稍后重试")
-            }
-            await sleep(QUOTA_POLL_INTERVAL, signal)
-            payload = await queryQuotaTask(
-              FREE_QUOTA_API,
-              cookie,
-              { taskId, returnUnissuedModels: false },
-              signal,
-            )
-            taskId = pendingTaskId(payload)
-          }
-          return { type, label, payload }
-        }),
-      )
-    })
-    return { auth: quota.auth, payloads: quota.value }
-  }
-
-  async function loadQuota(auth, signal) {
-    const cacheKey = digest(auth?.metadata?.cookie ?? "")
-    const hit = quotaCache.get(cacheKey)
-    if (hit && now() - hit.at < QUOTA_TTL) return { auth, ...hit.value }
-
-    const quota = await queryQuota(auth, signal)
-    const payloads = Array.isArray(quota.payloads) ? quota.payloads : []
-    const rows = []
-    const seen = new Set()
-    let totalModels = 0
-    let exhaustedModels = 0
-    let freeTierOnly = null
-    for (const batch of payloads) {
-      for (const row of quotaRows(batch.payload, batch.label)) {
-        if (seen.has(row.modelCode)) continue
-        seen.add(row.modelCode)
-        rows.push(row)
-      }
-      const batchSummary = quotaSummary(batch.payload)
-      totalModels += finite(batchSummary.totalModels) ?? 0
-      exhaustedModels += finite(batchSummary.exhaustedModels) ?? 0
-      freeTierOnly ??= findBoolean(batch.payload, [
-        "freeTierOnly",
-        "freeTierOnlyStatus",
-        "stopWhenExhausted",
-      ])
+  async function cliPath() {
+    if (cli.path) return cli.path
+    let found = await findCli()
+    if (!found) {
+      await installCli()
+      found = await findCli()
     }
+    if (!found) {
+      throw cliError(`没有找到 bailian CLI，请先运行 npm install -g ${CLI_PACKAGE}`, {
+        code: "cli-not-found",
+      })
+    }
+    cli.path = found
+    return found
+  }
 
+  async function authStatus(signal) {
+    try {
+      return await runCliJson(["auth", "status"], { signal })
+    } catch (error) {
+      if (isLoginError(error)) return { authenticated: false }
+      throw error
+    }
+  }
+
+  function oauthUrlOf(output) {
+    return text(String(output ?? "").match(/https:\/\/\S+/)?.[0])
+  }
+
+  async function startLogin() {
+    if (login.pending) return true
+    const command = await cliPath()
+    login.pending = true
+    login.url = ""
+    const generation = login.generation
+    let child
+    try {
+      child = spawnCli(command.file, [...command.args, "auth", "login", "--oauth", "--no-browser"], {
+        cwd: cliWorkdir,
+        env: cliEnv(),
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      })
+    } catch (error) {
+      login.pending = false
+      debugLog("login.spawn", error)
+      throw cliError("无法启动百炼 CLI 登录进程", { code: "cli-login-failed" })
+    }
+    login.child = child
+    let output = ""
+    let submitted = false
+    const collect = (chunk) => {
+      output += chunk.toString()
+      if (!login.url) {
+        const url = oauthUrlOf(output)
+        if (url) login.url = url
+      }
+      const code = text(output.match(/[?&]code=([^&\s]+)/)?.[1])
+      const state = text(output.match(/[?&]state=([^&\s]+)/)?.[1])
+      if (!submitted && code && state) {
+        submitted = true
+        submitLoginUrl(`http://127.0.0.1:12345/oauth/callback?code=${code}&state=${state}`)
+      }
+    }
+    child.stdout?.on("data", collect)
+    child.stderr?.on("data", collect)
+    const finish = () => {
+      if (generation !== login.generation) return
+      login.pending = false
+      login.child = null
+    }
+    child.on("error", (error) => {
+      debugLog("login.error", error)
+      finish()
+    })
+    child.on("close", finish)
+    setTimeout(() => {
+      if (generation === login.generation && login.child === child) {
+        try {
+          child.kill("SIGKILL")
+        } catch {
+          // The process may have exited already.
+        }
+      }
+    }, CLI_LOGIN_TIMEOUT).unref?.()
+    return true
+  }
+
+  function submitLoginUrl(value) {
+    const url = text(value)
+    const child = login.child
+    if (!url || !child?.stdin?.writable) return false
+    child.stdin.write(`${url}\n`)
+    return true
+  }
+
+  async function ensureLogin(signal, runOptions = {}) {
+    const status = await authStatus(signal)
+    if (hasConsoleAuth(status)) return
+    if (runOptions.interactive === false) {
+      throw expired("百炼登录已过期，请重新登录（bl auth login --oauth）")
+    }
+    await startLogin()
+    const started = now()
+    while (!login.url && login.pending && now() - started < CLI_LOGIN_URL_TIMEOUT) {
+      await sleep(500, signal)
+    }
+    if (!login.url) {
+      throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
+    }
+    throw expired(`请打开链接完成百炼登录：${login.url}`)
+  }
+
+  async function waitForLogin(signal, timeout = CLI_LOGIN_WAIT_TIMEOUT) {
+    const started = Date.now()
+    let closedAt = 0
+    for (;;) {
+      const status = await authStatus(signal).catch(() => null)
+      if (hasConsoleAuth(status)) return true
+      if (!login.pending) {
+        closedAt ||= Date.now()
+        if (Date.now() - closedAt >= LOGIN_SETTLE_GRACE) return false
+      }
+      if (Date.now() - started >= timeout) return false
+      await sleep(500, signal)
+    }
+  }
+
+  async function loginPrompt(signal) {
+    const status = await authStatus(signal)
+    if (hasConsoleAuth(status)) return null
+    await startLogin()
+    const started = now()
+    while (!login.url && login.pending && now() - started < CLI_LOGIN_URL_TIMEOUT) {
+      await sleep(500, signal)
+    }
+    if (!login.url) {
+      throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
+    }
+    return {
+      type: "password",
+      key: "oauthCallback",
+      message: `在浏览器打开以下链接并登录阿里云：${login.url}  授权后浏览器会跳到 http://127.0.0.1:12345/oauth/callback?code=…&state=…，页面打不开是正常的。把地址栏里的完整 URL 粘贴到这里。`,
+      messages: {
+        zh: `在浏览器打开以下链接并登录阿里云：${login.url}  授权后浏览器会跳到 http://127.0.0.1:12345/oauth/callback?code=…&state=…，页面打不开是正常的。把地址栏里的完整 URL 粘贴到这里。`,
+      },
+      placeholder: "http://127.0.0.1:12345/oauth/callback?code=…&state=…",
+    }
+  }
+
+  async function listQuotaRows(signal) {
+    const json = await runCliJson(["usage", "free", "--all"], { signal })
+    const list = Array.isArray(json) ? json : Array.isArray(json?.quotas) ? json.quotas : []
+    const rows = []
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue
+      const modelCode = firstText(item, ["model", "modelCode", "modelName", "name"])
+      if (!modelCode) continue
+      const total =
+        finite(item.total) ??
+        finite(item.quotaInitTotal) ??
+        finite(item.quota_total) ??
+        finite(item.quotaInit)
+      const remaining =
+        finite(item.remaining) ??
+        finite(item.quotaTotal) ??
+        finite(item.quota_remaining) ??
+        finite(item.quotaRemaining)
+      const usagePercent = finite(item.usagePercent)
+      const remainingPercent = finite(item.remainingPercent)
+      const used =
+        total != null && remaining != null
+          ? Math.max(0, total - remaining)
+          : total != null && usagePercent != null
+            ? (total * usagePercent) / 100
+            : null
+      rows.push({
+        modelCode,
+        modelType: firstText(item, ["type", "modelType"]),
+        total,
+        used,
+        remaining:
+          remaining ??
+          (total != null && remainingPercent != null ? (total * remainingPercent) / 100 : null),
+        expiresAt: firstDateText(item, [
+          "expires",
+          "expireTime",
+          "expiresAt",
+          "quotaValidityPeriod",
+          "quota_validity_period",
+        ]),
+        status:
+          firstText(item, ["quotaStatus", "quota_status"]) ||
+          (item.autoStop === true ? "auto-stop" : item.autoStop === false ? "no-auto-stop" : ""),
+        freeTierOnly:
+          item.autoStop === true
+            ? "true"
+            : item.autoStop === false
+              ? "false"
+              : firstText(item, ["freeTierOnly", "free_tier_only", "autoStop"]),
+      })
+    }
+    return rows
+  }
+
+  async function loadQuota(auth, signal, force = false) {
+    const cacheKey = digest(JSON.stringify([auth?.key ?? "", auth?.metadata?.keyId ?? ""]))
+    const hit = quotaCache.get(cacheKey)
+    if (!force && hit && now() - hit.at < QUOTA_TTL) return { auth, ...hit.value }
+
+    await ensureLogin(signal, { interactive: false })
+    const rows = await listQuotaRows(signal)
+    const candidates = chatRows(rows, now())
+    const available = candidates.filter((row) => isAvailableRow(row, now()))
     const value = {
       rows,
       summary: {
-        totalModels,
-        exhaustedModels,
+        totalModels: candidates.length,
+        exhaustedModels: candidates.length - available.length,
       },
-      freeTierOnly,
+      freeTierOnly: null,
     }
-    quotaCache.set(digest(quota.auth?.metadata?.cookie ?? ""), { at: now(), value })
-    return { auth: quota.auth, ...value }
+    quotaCache.set(cacheKey, { at: now(), value })
+    return { auth, ...value }
   }
+
 
   async function verifyApiKey(baseURL, apiKey, signal) {
     let response
@@ -1471,10 +1154,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
   function usageCard(data, auth) {
     const rows = Array.isArray(data.rows) ? data.rows : []
-    const available = rows.filter((row) => isAvailableRow(row, now()))
-    const summary = data.summary ?? {}
-    const exhaustedModels =
-      summary.exhaustedModels ?? rows.filter((row) => !isAvailableRow(row, now())).length
+    const candidates = chatRows(rows, now())
+    const available = candidates.filter((row) => isAvailableRow(row, now()))
+    const exhaustedModels = candidates.length - available.length
     const availableCount = available.length
     const overview = [
       `有额度 ${availableCount} 个`,
@@ -1551,14 +1233,91 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
-  async function resolveBaseURL(cookie, key, signal) {
+  async function listWorkspaces(signal) {
+    const json = await runCliJson(["workspace", "list"], { signal })
+    const list = Array.isArray(json) ? json : Array.isArray(json?.workspaces) ? json.workspaces : []
+    return list.map(mapWorkspace).filter((item) => item.workspaceId || item.endpoint)
+  }
+
+  async function getWorkspaces(signal, force = false) {
+    const cacheKey = "workspaces"
+    const hit = workspacesCache.get(cacheKey)
+    if (!force && hit && now() - hit.at < KEYS_TTL) return hit.value
+    const value = await listWorkspaces(signal)
+    workspacesCache.set(cacheKey, { at: now(), value })
+    return value
+  }
+
+  async function listKeys(signal) {
+    await ensureLogin(signal, { interactive: false })
+    const items = []
+    const seen = new Set()
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const data = { reqDTO: { pageNo: page, pageSize: PAGE_SIZE } }
+      const json = await runCliJson(
+        ["console", "call", "--api", CLI_LIST_KEYS_API, "--data", JSON.stringify(data)],
+        { signal },
+      )
+      const payload = businessPayload(json)
+      const pageItems = keyItems(payload)
+      let added = 0
+      for (const item of pageItems) {
+        const key = mapKey(item)
+        if (!key.id || seen.has(key.id)) continue
+        seen.add(key.id)
+        items.push(key)
+        added++
+      }
+      const total = findNumber(payload, ["total", "totalCount"])
+      if (!pageItems.length || !added) break
+      if (total != null) {
+        if (items.length >= total) break
+      } else if (pageItems.length < PAGE_SIZE) {
+        break
+      }
+    }
+    return items
+  }
+
+  async function getKeys(signal, force = false) {
+    const cacheKey = "keys"
+    const hit = keysCache.get(cacheKey)
+    if (!force && hit && now() - hit.at < KEYS_TTL) return hit.value
+    const value = await listKeys(signal)
+    keysCache.set(cacheKey, { at: now(), value })
+    return value
+  }
+
+  async function getKeyDetail(keyId, signal) {
+    for (const data of [
+      { reqDTO: { apiKeyId: keyId } },
+      { reqDTO: { id: keyId } },
+      { apiKeyId: keyId },
+      { id: keyId },
+    ]) {
+      try {
+        const json = await runCliJson(
+          ["console", "call", "--api", CLI_GET_KEY_API, "--data", JSON.stringify(data)],
+          { signal },
+        )
+        const item = keyItems(businessPayload(json))[0]
+        if (item) return mapKey(item)
+      } catch (error) {
+        if (isLoginError(error)) throw error
+      }
+    }
+    return null
+  }
+
+  async function resolveBaseURL(key, signal) {
     let endpoint = key.endpoint
     let workspaceName = key.workspaceName
     let workspaces = []
     try {
-      workspaces = await getWorkspaces(cookie, signal)
+      workspaces = await getWorkspaces(signal)
     } catch (error) {
       if (isLoginError(error)) throw error
+      debugLog("workspaces", error)
     }
     if (!endpoint && workspaces.length) {
       const match = workspaces.find((item) => item.workspaceId && item.workspaceId === key.workspaceId)
@@ -1571,18 +1330,13 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       }
     }
     if (!endpoint) {
-      const detail = await getKeyDetail(cookie, key.id, signal)
+      const detail = await getKeyDetail(key.id, signal)
       if (detail) {
         endpoint = detail.endpoint
         workspaceName = workspaceName || detail.workspaceName
       }
     }
-    if (!endpoint) {
-      if (key.workspaceId && workspaces.length) {
-        throw new BailianError("未能找到该 API Key 所属工作空间的 Base URL，请刷新百炼控制台后重试")
-      }
-      endpoint = DEFAULT_ENDPOINT
-    }
+    if (!endpoint) endpoint = DEFAULT_ENDPOINT
     return {
       endpoint: endpointOrigin(endpoint),
       workspaceName,
@@ -1593,18 +1347,16 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
   async function authorize(inputs, { signal } = {}) {
     try {
-      const cookie = cleanCookie(inputs?.cookie)
-      const keys = await getKeys(cookie, signal)
+      await ensureLogin(signal, { interactive: false })
+      const keys = await getKeys(signal)
       const keyId = text(inputs?.keyId)
       if (!keyId) return { type: "failed", error: "请选择要使用的百炼 API Key" }
       let key = keys.find((item) => item.id === keyId)
-      if (!key) {
-        key = await getKeyDetail(cookie, keyId, signal)
-      }
+      if (!key) key = await getKeyDetail(keyId, signal)
       if (!key) return { type: "failed", error: "选择的 API Key 已不存在，请重新登录" }
 
-      const fullKey = key.masked ? cleanKey(inputs?.fullKey) : cleanKey(key.key)
-      const resolved = await resolveBaseURL(cookie, key, signal)
+      const fullKey = cleanKey(text(inputs?.fullKey) || key.key)
+      const resolved = await resolveBaseURL(key, signal)
       await verifyApiKey(resolved.baseURL, fullKey, signal)
 
       const label = accountLabel(key, resolved.workspaceName)
@@ -1616,9 +1368,6 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         accountId: label,
         uid,
         metadata: {
-          cookie,
-          cookieUpdatedAt: stamp,
-          cookieCheckedAt: stamp,
           keyId: key.id,
           keyMasked: maskKey(fullKey),
           keyDescription: key.description,
@@ -1632,11 +1381,14 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           parentUid: key.parentUid,
           name: label,
           email: label,
+          loginMethod: "oauth",
+          cliVersion: cli.path?.version ?? CLI_VERSION,
+          signedInAt: stamp,
         },
       }
     } catch (error) {
       if (isLoginError(error)) {
-        return { type: "failed", error: "Cookie 已过期，请重新登录百炼控制台后粘贴新的 Cookie" }
+        return { type: "failed", error: failureMessage(error) }
       }
       return { type: "failed", error: failureMessage(error) }
     }
@@ -1645,30 +1397,22 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const method = {
     type: "api",
     keyless: true,
-    label: "百炼控制台 Cookie",
-    labels: { zh: "百炼控制台 Cookie", "zh-TW": "百煉控制台 Cookie" },
+    label: "阿里云 OAuth（bailian CLI）",
+    labels: { zh: "阿里云 OAuth（bailian CLI）", "zh-TW": "阿里雲 OAuth（bailian CLI）" },
     async ask(inputs = {}) {
-      if (!text(inputs.cookie)) {
-        return {
-          type: "password",
-          key: "cookie",
-          message:
-            "登录百炼控制台后，按 F12 → Network → 刷新 → 任一同域请求 → Request Headers，复制 Cookie 整行",
-          messages: {
-            zh: "登录百炼控制台后，按 F12 → Network → 刷新 → 任一同域请求 → Request Headers，复制 Cookie 整行",
-          },
-          placeholder: "login_aliyunid_ticket=…; login_current_pk=…",
+      const callback = text(inputs.oauthCallback)
+      if (callback) {
+        if (!submitLoginUrl(callback)) {
+          throw new BailianError("登录进程已结束，请重新发起 OAuth 登录")
         }
+        if (!(await waitForLogin(undefined))) {
+          throw new BailianError("OAuth 回调未被接受，请重新登录并粘贴完整的回调 URL")
+        }
+      } else {
+        const prompt = await loginPrompt(undefined)
+        if (prompt) return prompt
       }
-
-      const cookie = cleanCookie(inputs.cookie)
-      let keys
-      try {
-        keys = await getKeys(cookie)
-      } catch (error) {
-        if (isLoginError(error)) throw expired()
-        throw error
-      }
+      const keys = await getKeys(undefined)
       if (!keys.length) {
         throw new BailianError("没有找到 API Key，请先在百炼控制台创建 API Key 后再登录")
       }
@@ -1696,7 +1440,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
       const key = keys.find((item) => item.id === keyId)
       if (!key) throw new BailianError("选择的 API Key 已不存在，请重新登录")
-      if (key.masked && !text(inputs.fullKey)) {
+      if (isMaskedKey(key.key) && !text(inputs.fullKey)) {
         return {
           type: "password",
           key: "fullKey",
@@ -1728,21 +1472,23 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         try {
           const data = await loadQuota(auth, signal)
           const baseURL = text(data.auth?.metadata?.baseURL) || DEFAULT_BASE_URL
-          const apiKey = cleanKey(data.auth?.key)
-          const catalog = await listCatalog(baseURL, apiKey, signal).catch((error) => {
-            if (isLoginError(error)) throw error
-            debugLog("listCatalog", error)
-            return null
-          })
+          let catalog = null
+          const apiKey = text(data.auth?.key)
+          if (apiKey) {
+            catalog = await listCatalog(baseURL, apiKey, signal).catch((error) => {
+              if (isLoginError(error)) throw error
+              debugLog("listCatalog", error)
+              return null
+            })
+          }
           const models = {}
-          for (const row of data.rows) {
+          for (const row of chatRows(data.rows, now())) {
             if (!isAvailableRow(row, now())) continue
-            if (models[row.modelCode]) continue
             models[row.modelCode] = makeModel(row.modelCode, row, baseURL, catalog?.get(row.modelCode))
           }
           return models
         } catch (error) {
-          if (isLoginError(error)) throw expired()
+          if (isLoginError(error)) return {}
           debugLog("models", error)
           return {}
         }
@@ -1753,24 +1499,6 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       icon: ICON,
       maxConcurrency: 8,
       methods: [method],
-      options: [
-        {
-          key: "cookie_keepalive",
-          label: "保活 Cookie",
-          description:
-            "每 5 分钟用当前 Cookie 调一次百炼控制台的轻量接口，让登录会话在闲置时也不被回收。只对“滑动过期”有效，票据的绝对有效期到了仍需重新登录。",
-          labels: {
-            zh: "保活 Cookie",
-            "zh-TW": "保活 Cookie",
-          },
-          descriptions: {
-            zh: "每 5 分钟用当前 Cookie 调一次百炼控制台的轻量接口，让登录会话在闲置时也不被回收。只对“滑动过期”有效，票据的绝对有效期到了仍需重新登录。",
-            "zh-TW": "每 5 分鐘用目前 Cookie 呼叫一次百煉控制台的輕量介面，讓登入工作階段在閒置時也不被回收。只對「滑動過期」有效，票據的絕對有效期到了仍需重新登入。",
-          },
-          default: true,
-          placement: "top",
-        },
-      ],
       same(a, b) {
         if (!a || !b || a.type !== b.type) return false
         const aUid = text(a.metadata?.uid)
@@ -1792,7 +1520,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         } catch (error) {
           if (isLoginError(error)) {
             return {
-              error: "Cookie 已过期，请重新登录百炼控制台后粘贴新的 Cookie",
+              error: failureMessage(error),
               signIn: "expired",
               user: text(auth?.metadata?.name) || text(auth?.metadata?.email) || "阿里百炼",
             }

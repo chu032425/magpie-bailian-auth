@@ -1,7 +1,7 @@
 {
   "name": "magpie-bailian-auth",
   "version": "0.1.0",
-  "description": "Magpie plugin for Alibaba Cloud Bailian free models",
+  "description": "Magpie plugin for Alibaba Cloud Bailian free models via OAuth and bailian-cli",
   "type": "module",
   "main": "./index.mjs",
   "files": [
