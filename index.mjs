@@ -1170,7 +1170,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       key: "oauthCallback",
       message,
       messages: { zh: message },
-      placeholder: "http://127.0.0.1:12345/oauth/callback?code=…&state=…",
+      placeholder: "请粘贴授权后的完整回调地址（含 code 和 state）",
     }
   }
 
@@ -1848,7 +1848,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       const child = login.child
       return {
         url: login.url,
-        instructions: "在浏览器完成阿里云授权后，即使页面无法访问，也请复制地址栏中的完整回调 URL，粘贴回 Magpie。",
+        instructions: "请在下方“验证码”框中粘贴完整回调地址，不要只填 code。完成阿里云授权后，即使页面无法访问，也请复制浏览器地址栏里的整个 URL（含 code 和 state）。",
         method: "code",
         async callback(value, { signal } = {}) {
           let callback
@@ -1856,7 +1856,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
             callback = new URL(text(value))
           } catch {}
           if (callback?.origin !== CALLBACK_ORIGIN || callback.pathname !== CALLBACK_PATH || !callback.searchParams.get("code") || callback.searchParams.get("state") !== target.searchParams.get("state")) {
-            return { type: "failed", error: "回调 URL 无效或不属于本次登录，请重新授权。" }
+            return { type: "failed", error: "回调地址无效或不属于本次登录。请重新授权，并粘贴含 code 和 state 的完整回调地址。" }
           }
           if (!child || child !== login.child || !submitLoginUrl(callback.href) || !(await waitForLogin(signal))) {
             return { type: "failed", error: "百炼 CLI 未完成本次登录，请重新授权。" }
