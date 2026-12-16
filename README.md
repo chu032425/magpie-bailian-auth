@@ -19,7 +19,7 @@ magpie plugin add github:chu032425/magpie-bailian-auth
 magpie plugin on bailian
 ```
 
-插件需要 Node.js 18 或更高版本。首次登录时会提示安装 `bailian-cli@2.22.0`；也可以提前手动安装：
+插件运行在 Magpie 自带的 Bun 运行时上，**无需单独安装 Node.js**。首次登录时会提示安装 `bailian-cli@2.22.0`，插件会优先用内置 Bun 自动安装；如果你更想手动装（有 npm 时）也可以：
 
 ```powershell
 npm install --prefix "$HOME/.magpie/bailian-cli" bailian-cli@2.22.0
@@ -43,7 +43,7 @@ Magpie 的登录界面只显示一个通用的“正在开始登录…”，没�
 
 - 点“开始安装”后立即显示“安装中…”，不再显示安装按钮；点“查看安装结果”可检查进度，不会重复下载。
 - 检查时若 CLI 已通过版本验证，会显示“安装完成”和版本号，点“继续登录”进入 OAuth 授权。
-- 自动安装失败时，提示按 Magpie 的运行环境生成 Windows PowerShell、macOS 或 Linux 终端命令；检测到容器时，会明确提示在容器内执行。优先使用检测到的 npm，其次是 pnpm、Bun；都未检测到时，先提示安装带 npm 的 Node.js LTS。执行后点「检查手动安装结果」，不会再次下载。
+- 安装顺序为：Magpie 内置 Bun → 系统 npm → pnpm → 系统 Bun，所以即使机器上没有 Node.js 也能自动装好；只有全都不行时，才按 Magpie 的运行环境（Windows PowerShell / macOS / Linux，检测到容器则提示在容器内执行）给出手动命令，含安装带 npm 的 Node.js LTS 的指引。执行后点「检查手动安装结果」，不会再次下载。
 
 安装提示显示 **Magpie 运行环境中的实际路径**。默认优先使用当前用户的 `.magpie/bailian-cli`，可通过 `BAILIAN_CLI_DIR` 指定优先目录。Windows 还会尝试 `%LOCALAPPDATA%\magpie\bailian-cli`，设置了 `XDG_DATA_HOME` 的系统还会尝试其下的 `magpie/bailian-cli`。用户级安装不可用时才尝试全局安装；只有 CLI 通过版本探测才算成功。
 

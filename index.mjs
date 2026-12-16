@@ -165,6 +165,36 @@ function installCandidates(dir, bunPath = "") {
   return list
 }
 
+function bundledBunPath(execPath = process.execPath) {
+  const base = path.basename(String(execPath ?? "")).toLowerCase()
+  if (!base.includes("bun")) return ""
+  return String(execPath)
+}
+
+// Order matters: Magpie runs plugins on its own Bun, so installing through that
+// runtime first means no system Node.js/npm is required. Only fall back to the
+// system package managers (then a manual guide) when that is unavailable.
+function buildInstallCandidates(dirs, bunPath = "", builtinBun = "") {
+  const list = []
+  const add = (file, args, local = false, dir = "") => {
+    if (!file) return
+    const key = `${file}\u0000${args.join("\u0000")}\u0000${dir}`
+    if (list.some((item) => item.key === key)) return
+    list.push({ key, file, args, local, dir })
+  }
+  const uniqueDirs = [...new Set((dirs || []).map((dir) => text(dir)).filter(Boolean))]
+  for (const dir of uniqueDirs) {
+    if (builtinBun) add(builtinBun, ["add", "--cwd", dir, "--ignore-scripts", CLI_PACKAGE], true, dir)
+  }
+  for (const dir of uniqueDirs) {
+    add("npm", ["install", "--prefix", dir, "--no-fund", "--no-audit", CLI_PACKAGE], true, dir)
+    add("pnpm", ["add", "--dir", dir, CLI_PACKAGE], true, dir)
+  }
+  for (const candidate of installCandidates("", bunPath)) add(candidate.file, candidate.args, false, "")
+  add(bunPath || "bun", ["add", "-g", CLI_PACKAGE], false, "")
+  return list
+}
+
 function installGuide(platform, container, dir, manager, executable) {
   const windows = platform === "win32"
   const system = windows ? "Windows PowerShell" : platform === "darwin" ? "macOS 终端" : "Linux 终端"
@@ -1085,19 +1115,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const bun = text(process.env.BUN_INSTALL)
       ? path.join(process.env.BUN_INSTALL, "bin", process.platform === "win32" ? "bun.exe" : "bun")
       : ""
-    const candidates = []
-    const add = (candidate) => {
-      if (!candidate.file) return
-      const key = `${candidate.file}\u0000${candidate.args.join("\u0000")}\u0000${candidate.dir ?? ""}`
-      if (candidates.some((item) => item.key === key)) return
-      candidates.push({ ...candidate, key })
-    }
-    for (const dir of cliInstallDirs()) {
-      add({ file: "npm", args: ["install", "--prefix", dir, "--no-fund", "--no-audit", CLI_PACKAGE], local: true, dir })
-      add({ file: "pnpm", args: ["add", "--dir", dir, CLI_PACKAGE], local: true, dir })
-    }
-    for (const candidate of installCandidates("", bun)) add({ ...candidate, dir: "" })
-    add({ file: bun || "bun", args: ["add", "-g", CLI_PACKAGE], dir: "" })
+    const candidates = buildInstallCandidates(cliInstallDirs(), bun, bundledBunPath())
     for (const candidate of candidates) {
       try {
         cli.installTarget = candidate.dir || "全局安装目录"
@@ -2266,6 +2284,8 @@ export const _internal = {
   cliScriptFromShim,
   hasConsoleAuth,
   installCandidates,
+  buildInstallCandidates,
+  bundledBunPath,
   installFailureText,
   parseCliJson,
 }

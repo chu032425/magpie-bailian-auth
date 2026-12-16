@@ -740,6 +740,29 @@ test("keeps the global install as a fallback after both user-level candidates", 
   assert.ok(candidates.some((item) => item.file === "npm" && item.args.includes("-g")))
 })
 
+test("detects the bundled Bun runtime from the plugin's own executable", () => {
+  const windowsBun = "C:\\Users\\me\\AppData\\Local\\magpie\\bun\\1.4.5\\magpie-bun.exe"
+  assert.equal(_internal.bundledBunPath(windowsBun), windowsBun)
+  assert.equal(_internal.bundledBunPath("/opt/magpie/bun"), "/opt/magpie/bun")
+  assert.equal(_internal.bundledBunPath("/usr/bin/node"), "")
+  assert.equal(_internal.bundledBunPath("C:\\Program Files\\nodejs\\node.exe"), "")
+})
+
+test("installs through the bundled Bun before any system package manager", () => {
+  const dir = _internal.cliInstallDir("/home/tester")
+  const builtin = "/opt/magpie/bun"
+  const candidates = _internal.buildInstallCandidates([dir], "", builtin)
+  assert.equal(candidates[0].file, builtin)
+  assert.deepEqual(candidates[0].args.slice(0, 3), ["add", "--cwd", dir])
+  assert.equal(candidates[0].local, true)
+  assert.equal(candidates[0].dir, dir)
+  const firstSystem = candidates.findIndex((item) => item.file === "npm" && item.local)
+  assert.ok(firstSystem > 0)
+  assert.ok(candidates.some((item) => !item.local && item.args.includes("-g")))
+  // Without a bundled Bun the plan falls back to the system managers (npm first).
+  assert.equal(_internal.buildInstallCandidates([dir], "", "")[0].file, "npm")
+})
+
 test("does not echo unclassified installer output containing private data", () => {
   const marker = "private-test-marker"
   assert.doesNotMatch(_internal.installFailureText([`unexpected response: ${marker}`]), /private-test-marker/)
