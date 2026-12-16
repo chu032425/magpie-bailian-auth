@@ -432,7 +432,7 @@ function cliFailure(output) {
   const message = text(error.message) || "百炼 CLI 执行失败"
   const loggedOut = /No console access token|not authenticated|Not authenticated|sign in again/i.test(message)
   const requiresLogin = loggedOut || isLoginCode(code)
-  return cliError(requiresLogin ? "百炼登录已过期，请重新登录" : "百炼 CLI 返回错误，请检查账号权限和网络连接。", {
+  return cliError(output, {
     code: requiresLogin ? "cli-not-logged-in" : "cli-failed",
     ...(loggedOut ? { signIn: "expired" } : {}),
   })
@@ -881,6 +881,7 @@ function makeModel(id, row, baseURL, catalog) {
 }
 
 function failureMessage(error) {
+  if (error?.code === "cli-failed" || error?.code === "cli-not-logged-in") return error.message
   if (error?.name === "AbortError") return "请求已取消"
   const message = text(error?.message)
   if (isLoginError(error)) return message || "百炼登录已过期，请重新登录"
@@ -963,12 +964,11 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       input: runOptions.input,
     })
     if (!result) throw cliError("无法启动 bailian CLI", { code: "cli-not-found" })
-    const combined = `${result.stdout ?? ""}\n${result.stderr ?? ""}`
-    const failure = cliFailure(combined)
+    const failure = cliFailure(result.stderr) || cliFailure(result.stdout)
     if (failure) throw failure
     if (result.code !== 0) {
       throw cliError(
-        `百炼 CLI 执行失败（退出码 ${result.code}）`,
+        result.stderr || result.stdout || `百炼 CLI 执行失败（退出码 ${result.code}）`,
         { code: "cli-failed" },
       )
     }
@@ -1283,7 +1283,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       return (chunk) => {
         if (generation !== login.generation) return
         const part = chunk.toString()
-        login.output = (login.output + part).slice(-32_768)
+        login.output += part
         if (!login.url) {
           buffer = (buffer + part).slice(-32_768)
           login.url = oauthUrlOf(buffer)
@@ -1321,13 +1321,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   }
 
   function cliLoginErrorText(output) {
-    if (/invalid_grant|code is invalid/i.test(output)) return "授权码无效、已使用或已过期，请重新授权并使用新回调地址。"
-    if (/access_denied|authorization was denied/i.test(output)) return "授权被拒绝，请检查阿里云授权页面。"
-    if (/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed/i.test(output)) return "无法连接授权服务，请检查 Magpie 所在环境的网络和代理。"
-    const status = output.match(/(?:\bHTTP\s+|"httpStatus"\s*:\s*)([45]\d\d)\b/i)
-    if (status) return `授权服务返回 HTTP ${status[1]}。`
-    if (/EACCES|EPERM|permission denied/i.test(output)) return "CLI 没有读取或保存登录配置的权限。"
-    if (/CERT_HAS_EXPIRED|SELF_SIGNED_CERT|UNABLE_TO_VERIFY|certificate verify/i.test(output)) return "授权服务的 TLS 证书校验失败，请检查代理证书和系统时间。"
+    if (output.trim()) return output
     if (login.inputFailed) return "CLI 输入管道已关闭，回调未能送达。"
     if (login.exited && login.exitCode === 0) return "CLI 已正常退出，但 auth status 未确认控制台会话。请在 Magpie 所在环境检查 bl auth status --output json。"
     if (login.exited) return `CLI ${login.exitCode == null ? "被中断" : `退出码为 ${login.exitCode}`}，没有确认授权成功。`
@@ -1340,6 +1334,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     if (!url || !child?.stdin?.writable) return false
     if (child.stdin.writableEnded || child.stdin.destroyed) return false
     try {
+      login.output = ""
       child.stdin.end(`${url}\n`)
     } catch {
       login.inputFailed = true
@@ -1365,7 +1360,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   }
 
   async function signedIn() {
-    const status = await authStatus(undefined).catch(() => null)
+    const status = await authStatus(undefined)
     return hasConsoleAuth(status)
   }
 
@@ -1427,7 +1422,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     if (!(login.pending && login.child)) {
       await startLogin()
       if (!(await waitForLoginUrl())) {
-        throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
+        throw cliError(login.output || "无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
       }
     }
     const listening = await listenImpl()
@@ -1553,7 +1548,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     if (!(login.pending && login.child)) {
       await startLogin()
       if (!(await waitForLoginUrl())) {
-        throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
+        throw cliError(login.output || "无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
       }
     }
     if (!submitLoginUrl(value)) return false
@@ -1983,7 +1978,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       if (!(await signedIn())) {
         if (callback) {
           if (!(await submitCallback(callback))) {
-            throw new BailianError("OAuth 回调未被接受，请重新登录并粘贴完整的回调 URL")
+            throw new BailianError(cliLoginErrorText(login.output))
           }
         } else if (ready === "reopen") {
           const prompt = await beginAuthorize({ reopen: true })
@@ -1992,7 +1987,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           if (!(login.pending && login.child)) {
             await startLogin()
             if (!(await waitForLoginUrl())) {
-              throw cliError("无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", {
+              throw cliError(login.output || "无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", {
                 code: "cli-login-failed",
               })
             }
@@ -2000,6 +1995,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           return pastePrompt()
         } else if (ready === "done") {
           if (!(await waitForLogin(undefined, CLI_LOGIN_CONFIRM_WAIT))) {
+            if (login.exited) throw new BailianError(cliLoginErrorText(login.output))
             return authorizePrompt("还没有收到阿里云回调。如果浏览器已显示授权成功，请稍等再点一次。")
           }
         } else {
@@ -2076,7 +2072,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         }
         stage = "获取阿里云授权链接"
         await startLogin(true, startup)
-        if (!(await waitForLoginUrl(startup))) return { type: "failed", error: "百炼 CLI 未返回可用的授权链接。请在 Magpie 所在环境运行 bl auth login --oauth --no-browser 检查登录，完成后可返回选择 API Key。" }
+        if (!(await waitForLoginUrl(startup))) return { type: "failed", error: login.exited && !login.url ? cliLoginErrorText(login.output) : "百炼 CLI 未返回可用的授权链接。请在 Magpie 所在环境运行 bl auth login --oauth --no-browser 检查登录，完成后可返回选择 API Key。" }
       } catch (error) {
         if (signal?.aborted) throw error
         if (deadline.aborted || error?.code === "cli-timeout") return { type: "failed", error: `${stage}超时。请在运行 Magpie 的环境检查 bl --version 和 bl auth status --output json；若均正常，可运行 bl auth login --oauth --no-browser 完成授权。` }
@@ -2106,18 +2102,10 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           if (child !== login.child) return { type: "failed", error: "本次登录进程已结束，请用新授权页面生成的回调地址重试。" }
           const query = new URLSearchParams({ code: callback.searchParams.get("code"), state: callback.searchParams.get("state") })
           if (!submitLoginUrl(`${CALLBACK_ORIGIN}${CALLBACK_PATH}?${query}`)) {
-            const detail = cliLoginErrorText(login.output)
-            return {
-              type: "failed",
-              error: detail ? `百炼 CLI 未能接收回调：${detail}` : "百炼 CLI 登录进程已结束，请重新授权。",
-            }
+            return { type: "failed", error: cliLoginErrorText(login.output) }
           }
           if (!(await waitForLogin(signal))) {
-            const detail = cliLoginErrorText(login.output)
-            return {
-              type: "failed",
-              error: detail ? `百炼 CLI 未完成本次登录：${detail}` : "百炼 CLI 未完成本次登录，请重新授权。",
-            }
+            return { type: "failed", error: cliLoginErrorText(login.output) }
           }
           return finishClientLogin(signal)
         },
@@ -2196,7 +2184,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           }
           debugLog("usage", error)
           return {
-            error: `查询免费额度失败：${failureMessage(error)}`,
+            error: failureMessage(error),
             signIn: "kept",
             user: text(auth?.metadata?.name) || text(auth?.metadata?.email) || "阿里百炼",
           }
@@ -2224,7 +2212,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
             const results = await runCliJson(args, { timeout: 10 * 60_000 })
             status.message = Array.isArray(results) && !results.length ? "没有需要设置的免费模型。" : "用完即停已设置完成。"
           } catch (error) {
-            status.message = "设置未完成，请刷新查看各模型状态后重试。"
+            status.message = failureMessage(error)
             debugLog("autoStop", error)
           } finally {
             quotaCache.clear()

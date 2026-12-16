@@ -310,7 +310,7 @@ test("container OAuth hands Magpie the URL and accepts only the matching loopbac
   assert.equal((await auth.methods[0].ask({})).key, "keyId")
 })
 
-test("client OAuth finishes piped input and reports an unclassified CLI exit without leaking output", async () => {
+test("client OAuth returns unclassified CLI diagnostics verbatim", async () => {
   loggedIn = false
   const { auth } = await hooks({ spawn(file, args) {
     const child = fakeSpawn([])(file, args)
@@ -323,8 +323,23 @@ test("client OAuth finishes piped input and reports an unclassified CLI exit wit
   } })
   const flow = await auth.methods.find((entry) => entry.type === "oauth").authorize()
   const result = await flow.callback("http://127.0.0.1:12345/oauth/callback?code=sample&state=state")
-  assert.match(result.error, /退出码为 9/)
-  assert.doesNotMatch(result.error, /private diagnostic/)
+  assert.equal(result.error, "private diagnostic")
+})
+
+test("preserves the complete CLI error, hint, line endings and exit code", async () => {
+  loggedIn = false
+  const diagnostic = "Error: OAuth session file access failed.\r\nHint: Use a private directory.\r\nExit code: 1\r\n"
+  const { auth } = await hooks({ spawn(file, args) {
+    const child = fakeSpawn([])(file, args)
+    child.stdin.end = () => {
+      child.stderr.emit("data", Buffer.from(diagnostic))
+      child.emit("close", 1)
+    }
+    return child
+  } })
+  const flow = await auth.methods.find((entry) => entry.type === "oauth").authorize()
+  const result = await flow.callback("http://127.0.0.1:12345/oauth/callback?code=sample&state=state")
+  assert.equal(result.error, diagnostic)
 })
 
 test("client OAuth reuses a signed-in CLI and verifies a single usable key", async () => {
