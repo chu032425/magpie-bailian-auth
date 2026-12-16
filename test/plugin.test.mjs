@@ -139,9 +139,11 @@ function fakeSpawn(prompts) {
       child.stderr.emit(
         "data",
         Buffer.from(
-          "Open this login URL in a browser on your computer or phone:\nhttps://signin.aliyun.com/oauth2/v1/auth?client_id=test&state=state\n",
+          "Open this login URL in a browser on your computer or phone:\nhttps://signin.aliyun.com/oauth2/v1/auth?client_id=test&state=state&code_challenge=fixture&code_challenge_method=S2",
         ),
       )
+      child.stdout.emit("data", Buffer.from("other stream\n"))
+      child.stderr.emit("data", Buffer.from("56After authorizing, copy the callback URL.\n"))
     }, 0)
     return child
   }
@@ -299,7 +301,7 @@ test("container OAuth hands Magpie the URL and accepts only the matching loopbac
   assert.equal(flow.method, "code")
   const entry = new URL(flow.url)
   assert.equal(entry.origin + entry.pathname, "https://account.aliyun.com/login/login.htm")
-  assert.equal(entry.searchParams.get("oauth_callback"), "https://signin.aliyun.com/oauth2/v1/auth?client_id=test&state=state")
+  assert.equal(entry.searchParams.get("oauth_callback"), "https://signin.aliyun.com/oauth2/v1/auth?client_id=test&state=state&code_challenge=fixture&code_challenge_method=S256")
   const callback = "http://127.0.0.1:12345/oauth/callback?code=sample&state="
   assert.equal((await flow.callback(callback + "wrong")).type, "failed")
   loggedIn = true
@@ -391,6 +393,14 @@ test("authorizes with the CLI workspace endpoint and verifies the key", async ()
   assert.equal(result.metadata.anthropicURL, `https://${ENDPOINT}/apps/anthropic`)
   assert.equal(result.metadata.loginMethod, "oauth")
   assert.equal(result.metadata.keyId, "900001")
+})
+
+test("key verification does not expose transport diagnostics in the login prompt", async () => {
+  const { auth } = await hooks({ fetch: async () => { throw new Error(`private detail: ${FULL_KEY}`) } })
+  const result = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /检查网络和代理/)
+  assert.ok(!result.error.includes(FULL_KEY))
 })
 
 test("uses a full key from the key list without asking for another one", async () => {
@@ -680,6 +690,17 @@ test("card enables free-tier auto-stop only on click and for the selected worksp
   await new Promise((resolve) => setImmediate(resolve))
   assert.ok((await auth.usage(getAuth)).windows.some((row) => row.display.includes("设置完成")))
   assert.deepEqual(calls.find((args) => args.includes("freetier")), ["usage", "freetier", "--all", "--on", "--yes", "--workspace-id", WORKSPACE_ID, "--output", "json"])
+})
+
+test("manual install guidance matches the host shell, package manager and container", () => {
+  const windows = _internal.installGuide("win32", false, "C:\\User Data\\CLI", "npm", "C:\\Program Files\\nodejs\\npm.cmd")
+  assert.match(windows, /Windows PowerShell/)
+  assert.ok(windows.includes("& 'C:\\Program Files\\nodejs\\npm.cmd' install --prefix 'C:\\User Data\\CLI'"))
+  const linux = _internal.installGuide("linux", true, "/data/cli", "pnpm", "/usr/bin/pnpm")
+  assert.match(linux, /容器内的 Linux 终端/)
+  assert.match(linux, /add --dir '\/data\/cli'/)
+  assert.match(_internal.installGuide("darwin", false, "/data/cli", "bun", "/opt/bin/bun"), /macOS 终端[\s\S]+add --cwd/)
+  assert.match(_internal.installGuide("linux", false, "/data/cli"), /未检测到[\s\S]+Node\.js LTS/)
 })
 
 test("installs the CLI under the user's home, not the global npm prefix", () => {

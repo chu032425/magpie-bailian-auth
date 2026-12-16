@@ -10,7 +10,7 @@
 ## 安装
 
 ```powershell
-magpie plugin add C:\repos\magpie插件\bailian-auth
+magpie plugin add github:chu032425/magpie-bailian-auth
 ```
 
 安装后重启 Magpie，或者执行：
@@ -28,7 +28,7 @@ npm install --prefix "$HOME/.magpie/bailian-cli" bailian-cli@2.22.0
 如果 `bl` 不在 `PATH` 中，可以用环境变量指定：
 
 ```powershell
-$env:BAILIAN_CLI = "C:\Users\you\AppData\Local\pnpm\bl.CMD"
+$env:BAILIAN_CLI = "$env:LOCALAPPDATA\pnpm\bl.cmd"
 ```
 
 插件会按以下顺序查找 CLI：
@@ -41,9 +41,9 @@ $env:BAILIAN_CLI = "C:\Users\you\AppData\Local\pnpm\bl.CMD"
 
 Magpie 的登录界面只显示一个通用的“正在开始登录…”，没有进度条接口。插件因此在 CLI 缺失时先返回一个安装提示：
 
-- 提示里点“开始安装”，插件会下载 `bailian-cli@2.22.0`，最多等 20 秒后刷新提示，显示“正在安装 … 已用时 N 秒”
-- 安装完成后点“继续登录”，就会进入 OAuth 授权
-- 安装失败时提示里会给出原因（例如没有写权限、连不上 npm registry）和一条可复制的手动安装命令
+- 点“开始安装”后立即显示“安装中…”，不再显示安装按钮；点“查看安装结果”可检查进度，不会重复下载。
+- 检查时若 CLI 已通过版本验证，会显示“安装完成”和版本号，点“继续登录”进入 OAuth 授权。
+- 自动安装失败时，提示按 Magpie 的运行环境生成 Windows PowerShell、macOS 或 Linux 终端命令；检测到容器时，会明确提示在容器内执行。优先使用检测到的 npm，其次是 pnpm、Bun；都未检测到时，先提示安装带 npm 的 Node.js LTS。执行后点「检查手动安装结果」，不会再次下载。
 
 安装提示显示 **Magpie 运行环境中的实际路径**。默认优先使用当前用户的 `.magpie/bailian-cli`，可通过 `BAILIAN_CLI_DIR` 指定优先目录。Windows 还会尝试 `%LOCALAPPDATA%\magpie\bailian-cli`，设置了 `XDG_DATA_HOME` 的系统还会尝试其下的 `magpie/bailian-cli`。用户级安装不可用时才尝试全局安装；只有 CLI 通过版本探测才算成功。
 
