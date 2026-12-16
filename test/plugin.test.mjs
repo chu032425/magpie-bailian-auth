@@ -297,13 +297,32 @@ test("container OAuth hands Magpie the URL and accepts only the matching loopbac
   assert.equal(await method.ask({}), null)
   const flow = await method.authorize()
   assert.equal(flow.method, "code")
-  assert.equal(flow.url, "https://signin.aliyun.com/oauth2/v1/auth?client_id=test&state=state")
+  const entry = new URL(flow.url)
+  assert.equal(entry.origin + entry.pathname, "https://account.aliyun.com/login/login.htm")
+  assert.equal(entry.searchParams.get("oauth_callback"), "https://signin.aliyun.com/oauth2/v1/auth?client_id=test&state=state")
   const callback = "http://127.0.0.1:12345/oauth/callback?code=sample&state="
   assert.equal((await flow.callback(callback + "wrong")).type, "failed")
   loggedIn = true
   const result = await flow.callback(callback + "state")
   assert.match(result.error, /选择 API Key/)
   assert.equal((await auth.methods[0].ask({})).key, "keyId")
+})
+
+test("client OAuth finishes piped input and reports an unclassified CLI exit without leaking output", async () => {
+  loggedIn = false
+  const { auth } = await hooks({ spawn(file, args) {
+    const child = fakeSpawn([])(file, args)
+    child.stdin.end = (line) => {
+      assert.equal(line, "http://127.0.0.1:12345/oauth/callback?code=sample&state=state\n")
+      child.stderr.emit("data", Buffer.from("private diagnostic"))
+      child.emit("close", 9)
+    }
+    return child
+  } })
+  const flow = await auth.methods.find((entry) => entry.type === "oauth").authorize()
+  const result = await flow.callback("http://127.0.0.1:12345/oauth/callback?code=sample&state=state")
+  assert.match(result.error, /退出码为 9/)
+  assert.doesNotMatch(result.error, /private diagnostic/)
 })
 
 test("client OAuth reuses a signed-in CLI and verifies a single usable key", async () => {
@@ -490,6 +509,16 @@ test("prefers the quota row that still has balance for a duplicate model", async
 })
 
 test("reads the quota fields the CLI actually prints", async () => {
+  const states = [true, false, null]
+  const { auth: stateAuth } = await hooks()
+  cliHandlers.set("usage free", () => states.map((autoStop, index) => quotaRow({ model: `qwen-test-${index}`, autoStop })))
+  const stateCard = await stateAuth.usage(async () => ({ key: FULL_KEY }))
+  for (const [index, label] of ["是", "否", "未知"].entries()) {
+    assert.ok(stateCard.windows.some((item) => item.name.startsWith(`qwen-test-${index} `) && item.name.endsWith(`用完即停：${label}`)))
+  }
+})
+
+test("reads CLI quota totals, expiry and validity fields", async () => {
   cliHandlers.set("usage free", () => [
     {
       model: "qwen4-max",
@@ -638,10 +667,18 @@ test("card enables free-tier auto-stop only on click and for the selected worksp
   const getAuth = async () => ({ key: FULL_KEY, metadata: { keyId: "900001", workspaceId: WORKSPACE_ID } })
   const card = await auth.usage(getAuth)
   const [button] = card.actions
-  assert.match(button.confirm, /额度耗尽/)
+  assert.equal(button.confirm, undefined)
   assert.ok(!calls.some((args) => args.includes("freetier")))
-  cliHandlers.set("usage freetier", () => [{}])
-  assert.match((await auth.action(getAuth, null, { id: button.id })).message, /已设为/)
+  let finish
+  const pending = new Promise((resolve) => { finish = resolve })
+  cliHandlers.set("usage freetier", () => pending)
+  assert.match((await auth.action(getAuth, null, { id: button.id })).message, /后台/)
+  assert.match((await auth.action(getAuth, null, { id: button.id })).message, /忽略/)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(calls.filter((args) => args.includes("freetier")).length, 1)
+  finish([{}])
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.ok((await auth.usage(getAuth)).windows.some((row) => row.display.includes("设置完成")))
   assert.deepEqual(calls.find((args) => args.includes("freetier")), ["usage", "freetier", "--all", "--on", "--yes", "--workspace-id", WORKSPACE_ID, "--output", "json"])
 })
 
@@ -665,6 +702,11 @@ test("keeps the global install as a fallback after both user-level candidates", 
   const firstGlobal = candidates.indexOf(global[0])
   assert.ok(firstGlobal > lastLocal)
   assert.ok(candidates.some((item) => item.file === "npm" && item.args.includes("-g")))
+})
+
+test("does not echo unclassified installer output containing private data", () => {
+  const marker = "private-test-marker"
+  assert.doesNotMatch(_internal.installFailureText([`unexpected response: ${marker}`]), /private-test-marker/)
 })
 
 test("summarizes EACCES install failures instead of dumping the npm log", () => {

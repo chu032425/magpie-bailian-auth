@@ -424,11 +424,10 @@ function cliFailure(output) {
   if (!error || typeof error !== "object") return null
   const code = text(error.code)
   const message = text(error.message) || "百炼 CLI 执行失败"
-  const hint = text(error.hint)
   const loggedOut = /No console access token|not authenticated|Not authenticated|sign in again/i.test(message)
-  return cliError(message, {
-    code: loggedOut ? "cli-not-logged-in" : code ? `cli-${code}` : "cli-failed",
-    hint,
+  const requiresLogin = loggedOut || isLoginCode(code)
+  return cliError(requiresLogin ? "百炼登录已过期，请重新登录" : "百炼 CLI 返回错误，请检查账号权限和网络连接。", {
+    code: requiresLogin ? "cli-not-logged-in" : "cli-failed",
     ...(loggedOut ? { signIn: "expired" } : {}),
   })
 }
@@ -907,16 +906,12 @@ function installFailureText(failures) {
   if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|network|socket hang up/i.test(output)) {
     return "自动安装 bailian CLI 失败：无法连接 npm registry，请检查网络或代理"
   }
-  const firstLine = output
-    .split("\n")
-    .map((line) => line.trim())
-    .find((line) => line && !/^npm (error|warn)/i.test(line))
-  return firstLine ? `自动安装 bailian CLI 失败：${firstLine.slice(0, 300)}` : "自动安装 bailian CLI 失败"
+  return "自动安装 bailian CLI 失败，请检查安装目录和包管理器。"
 }
 
 function debugLog(scope, error) {
   if (!process.env.MAGPIE_BAILIAN_DEBUG) return
-  const detail = error?.stack ?? error?.message ?? String(error)
+  const detail = ["ENOENT", "EACCES", "EPERM", "ECONNREFUSED", "ETIMEDOUT", "cli-timeout", "cli-failed"].includes(error?.code) ? error.code : "操作失败"
   console.error(`[bailian] ${scope}: ${detail}`)
 }
 
@@ -934,6 +929,8 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const keysCache = new Map()
   const workspacesCache = new Map()
   const quotaCache = new Map()
+  let autoStopRunning = false
+  let autoStopResult = null
 
   const cliRunner = typeof options.runCli === "function" ? options.runCli : runProcess
   const injectedRunner = typeof options.runCli === "function"
@@ -981,7 +978,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     if (failure) throw failure
     if (result.code !== 0) {
       throw cliError(
-        `百炼 CLI 执行失败（退出码 ${result.code}）：${text(result.stderr) || text(result.stdout) || "没有输出"}`,
+        `百炼 CLI 执行失败（退出码 ${result.code}）`,
         { code: "cli-failed" },
       )
     }
@@ -1252,9 +1249,15 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   function oauthUrlOf(output) {
     for (const match of String(output ?? "").matchAll(/https:\/\/[^\s"'<>]+/g)) {
       const url = match[0].replace(/[),.;]+$/, "")
-      if (!url.startsWith(CALLBACK_ORIGIN)) return url
+      if (/^https:\/\/signin\.aliyun\.com\/oauth2\/v1\/auth\?/.test(url)) return url
     }
     return ""
+  }
+
+  function accountLoginUrl() {
+    const entry = new URL("https://account.aliyun.com/login/login.htm")
+    entry.searchParams.set("oauth_callback", login.url)
+    return entry.href
   }
 
   async function startLogin(fresh = false) {
@@ -1273,10 +1276,11 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     login.output = ""
     login.exitCode = null
     login.exited = false
+    login.inputFailed = false
     const generation = ++login.generation
     let child
     try {
-      child = spawnCli(command.file, [...command.args, "auth", "login", "--oauth", "--no-browser"], {
+      child = spawnCli(command.file, [...command.args, "auth", "login", "--oauth", "--no-browser", "--output", "json"], {
         cwd: cliWorkdir,
         env: cliEnv(),
         windowsHide: true,
@@ -1289,6 +1293,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
     login.child = child
     const collect = (chunk) => {
+      if (generation !== login.generation) return
       login.output = `${login.output}${chunk.toString()}`.slice(-32_768)
       if (!login.url) {
         const url = oauthUrlOf(login.output)
@@ -1297,6 +1302,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
     child.stdout?.on("data", collect)
     child.stderr?.on("data", collect)
+    child.stdin?.on?.("error", () => {
+      if (generation === login.generation) login.inputFailed = true
+    })
     const finish = (code) => {
       if (generation !== login.generation) return
       login.exitCode = typeof code === "number" ? code : null
@@ -1326,15 +1334,27 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     if (/invalid_grant|code is invalid/i.test(output)) return "授权码无效、已使用或已过期，请重新授权并使用新回调地址。"
     if (/access_denied|authorization was denied/i.test(output)) return "授权被拒绝，请检查阿里云授权页面。"
     if (/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed/i.test(output)) return "无法连接授权服务，请检查 Magpie 所在环境的网络和代理。"
-    const status = output.match(/\bHTTP ([45]\d\d)\b/)
-    return status ? `授权服务返回 HTTP ${status[1]}。` : ""
+    const status = output.match(/(?:\bHTTP\s+|"httpStatus"\s*:\s*)([45]\d\d)\b/i)
+    if (status) return `授权服务返回 HTTP ${status[1]}。`
+    if (/EACCES|EPERM|permission denied/i.test(output)) return "CLI 没有读取或保存登录配置的权限。"
+    if (/CERT_HAS_EXPIRED|SELF_SIGNED_CERT|UNABLE_TO_VERIFY|certificate verify/i.test(output)) return "授权服务的 TLS 证书校验失败，请检查代理证书和系统时间。"
+    if (login.inputFailed) return "CLI 输入管道已关闭，回调未能送达。"
+    if (login.exited && login.exitCode === 0) return "CLI 已正常退出，但 auth status 未确认控制台会话。请在 Magpie 所在环境检查 bl auth status --output json。"
+    if (login.exited) return `CLI ${login.exitCode == null ? "被中断" : `退出码为 ${login.exitCode}`}，没有确认授权成功。`
+    return "回调已提交，但等待 CLI 确认登录超时。请检查 Magpie 所在环境能否连接阿里云授权服务。"
   }
 
   function submitLoginUrl(value) {
     const url = text(value)
     const child = login.child
     if (!url || !child?.stdin?.writable) return false
-    child.stdin.write(`${url}\n`)
+    if (child.stdin.writableEnded || child.stdin.destroyed) return false
+    try {
+      child.stdin.end(`${url}\n`)
+    } catch {
+      login.inputFailed = true
+      return false
+    }
     return true
   }
 
@@ -1364,7 +1384,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     let closedAt = 0
     for (;;) {
       const status = await authStatus(signal).catch(() => null)
+      signal?.throwIfAborted()
       if (hasConsoleAuth(status)) return true
+      if (login.inputFailed || (login.exited && login.exitCode !== 0)) return false
       if (!login.pending) {
         closedAt ||= Date.now()
         const grace = login.exitCode === 0 ? LOGIN_SETTLE_GRACE : Math.min(LOGIN_SETTLE_GRACE, 5_000)
@@ -1376,7 +1398,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   }
 
   function pastePrompt(reason = "") {
-    const link = login.url ? `授权链接：${login.url}\n` : ""
+    const link = login.url ? `授权链接：${accountLoginUrl()}\n` : ""
     const message =
       `${reason ? `${reason}\n` : ""}${link}` +
       "在浏览器打开链接并登录阿里云。授权后浏览器会跳到 http://127.0.0.1:12345/oauth/callback?code=…&state=…，" +
@@ -1391,7 +1413,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   }
 
   function authorizePrompt(reason = "") {
-    const link = login.url ? `授权链接：${login.url}\n` : ""
+    const link = login.url ? `授权链接：${accountLoginUrl()}\n` : ""
     const message =
       `${reason ? `${reason}\n` : ""}${link}` +
       "已尝试在默认浏览器打开阿里云授权页。完成登录和授权后点“已完成授权”，插件会自动继续读取 API Key；" +
@@ -1419,7 +1441,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       }
     }
     const listening = await listenImpl()
-    const opened = await openBrowserImpl(login.url)
+    const opened = await openBrowserImpl(accountLoginUrl())
     if (!listening) {
       return pastePrompt(`${opened ? "已尝试打开授权页。" : "请手动打开下面的授权链接。"}本地回调端口 12345 不可用，授权后请粘贴完整回调 URL。`)
     }
@@ -1575,6 +1597,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     for (const item of list) {
       if (!item || typeof item !== "object") continue
       const modelCode = firstText(item, ["model", "modelCode", "modelName", "name"])
+      const autoStop = String(item.autoStop ?? item.freeTierOnly ?? item.free_tier_only ?? "").trim().toLowerCase()
       if (!modelCode) continue
       const total =
         finite(item.total) ??
@@ -1612,12 +1635,8 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         status:
           firstText(item, ["quotaStatus", "quota_status"]) ||
           (item.autoStop === true ? "auto-stop" : item.autoStop === false ? "no-auto-stop" : ""),
-        freeTierOnly:
-          item.autoStop === true
-            ? "true"
-            : item.autoStop === false
-              ? "false"
-              : firstText(item, ["freeTierOnly", "free_tier_only", "autoStop"]),
+        freeTierOnly: ["true", "1", "on", "enabled"].includes(autoStop) ? "true"
+          : ["false", "0", "off", "disabled"].includes(autoStop) ? "false" : "",
       })
     }
     return rows
@@ -1728,6 +1747,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         aside: true,
       },
     ]
+    if (autoStopResult && autoStopResult.keyId === auth?.metadata?.keyId) {
+      windows.push({ name: "用完即停设置", display: autoStopResult.message, aside: true })
+    }
 
     for (const row of available.slice(0, MAX_USAGE_ROWS)) {
       const remaining = rowRemaining(row)
@@ -1744,10 +1766,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       else if (total != null) pieces.push(`共 ${formatQuota(total)}`)
       const expiry = expiryText(row.expiresAt, now())
       if (expiry) pieces.push(`到期 ${expiry}`)
-      if (row.freeTierOnly && !/false|off|disabled/i.test(row.freeTierOnly)) pieces.push("用完即停已开启")
-      else if (row.status) pieces.push(row.status)
+      const stopLabel = row.freeTierOnly === "true" ? "是" : row.freeTierOnly === "false" ? "否" : "未知"
       windows.push({
-        name: `${row.modelCode}${row.modelType ? ` · ${row.modelType}` : ""}`,
+        name: `${row.modelCode}${row.modelType ? ` · ${row.modelType}` : ""} · 用完即停：${stopLabel}`,
         used: percent,
         amount: used ?? 0,
         limit: total,
@@ -1782,7 +1803,6 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       actions: [{
         id: AUTO_STOP_ACTION,
         label: "用完即停",
-        confirm: "将当前工作空间所有符合条件的免费模型设为用完自动关闭？免费额度耗尽后，请求将失败，不再转为按量计费。",
       }],
       user: text(auth?.metadata?.name) || text(auth?.metadata?.email) || "阿里百炼",
       renew: "off",
@@ -2070,7 +2090,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       const child = login.child
       if (!child) return { type: "failed", error: "百炼 CLI 登录进程已结束，请重新授权。" }
       return {
-        url: login.url,
+        url: accountLoginUrl(),
         instructions: "请在下方“验证码”框中粘贴完整回调地址，不要只填 code。完成阿里云授权后，即使页面无法访问，也请复制浏览器地址栏里的整个 URL（含 code 和 state）。",
         method: "code",
         async callback(value, { signal } = {}) {
@@ -2078,11 +2098,15 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           try {
             callback = new URL(text(value))
           } catch {}
-          if (callback?.origin !== CALLBACK_ORIGIN || callback.pathname !== CALLBACK_PATH || !callback.searchParams.get("code") || callback.searchParams.get("state") !== target.searchParams.get("state")) {
+          if (callback?.origin === CALLBACK_ORIGIN && callback.pathname === CALLBACK_PATH && callback.searchParams.get("state") === target.searchParams.get("state") && callback.searchParams.has("error")) {
+            return { type: "failed", error: "阿里云未批准本次授权，请在浏览器重新登录并同意授权。" }
+          }
+          if (callback?.origin !== CALLBACK_ORIGIN || callback.pathname !== CALLBACK_PATH || callback.searchParams.getAll("code").length !== 1 || !callback.searchParams.get("code")?.trim() || callback.searchParams.getAll("state").length !== 1 || callback.searchParams.get("state") !== target.searchParams.get("state")) {
             return { type: "failed", error: "回调地址无效或不属于本次登录。请重新授权，并粘贴含 code 和 state 的完整回调地址。" }
           }
-          callback.hash = ""
-          if (!child || child !== login.child || !submitLoginUrl(callback.href)) {
+          if (child !== login.child) return { type: "failed", error: "本次登录进程已结束，请用新授权页面生成的回调地址重试。" }
+          const query = new URLSearchParams({ code: callback.searchParams.get("code"), state: callback.searchParams.get("state") })
+          if (!submitLoginUrl(`${CALLBACK_ORIGIN}${CALLBACK_PATH}?${query}`)) {
             const detail = cliLoginErrorText(login.output)
             return {
               type: "failed",
@@ -2179,24 +2203,36 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           }
         }
       },
-      async action(getAuth, _provider, { id, signal } = {}) {
+      async action(getAuth, _provider, { id } = {}) {
         if (id !== AUTO_STOP_ACTION) throw new BailianError("未知的额度卡片操作")
         const auth = await getAuth()
         if (!auth?.metadata?.keyId) throw new BailianError("未能确认卡片账号，请重新登录。")
-        await ensureLogin(signal)
-        const keys = await getKeys(signal, true)
-        const key = keys.find((item) => item.id === auth.metadata.keyId)
-        if (!key || (auth.metadata.workspaceId && key.workspaceId !== auth.metadata.workspaceId)) {
-          throw new BailianError("当前 CLI 账号与卡片不匹配，未修改设置。")
-        }
-        const args = ["usage", "freetier", "--all", "--on", "--yes"]
-        if (key.workspaceId) args.push("--workspace-id", key.workspaceId)
-        try {
-          const results = await runCliJson(args, { signal })
-          return { message: Array.isArray(results) && !results.length ? "没有需要设置的免费模型。" : "免费模型已设为用完自动关闭。" }
-        } finally {
-          quotaCache.clear()
-        }
+        if (autoStopRunning) return { message: "上一次设置仍在执行，本次点击已忽略。" }
+        autoStopRunning = true
+        const status = { keyId: auth.metadata.keyId, message: "正在后台设置用完即停。" }
+        autoStopResult = status
+        void (async () => {
+          try {
+            await ensureLogin()
+            const keys = await getKeys(undefined, true)
+            const key = keys.find((item) => item.id === auth.metadata.keyId)
+            if (!key || (auth.metadata.workspaceId && key.workspaceId !== auth.metadata.workspaceId)) {
+              status.message = "当前 CLI 账号与卡片不匹配，未修改设置。"
+              return
+            }
+            const args = ["usage", "freetier", "--all", "--on", "--yes"]
+            if (key.workspaceId) args.push("--workspace-id", key.workspaceId)
+            const results = await runCliJson(args, { timeout: 10 * 60_000 })
+            status.message = Array.isArray(results) && !results.length ? "没有需要设置的免费模型。" : "用完即停已设置完成。"
+          } catch (error) {
+            status.message = "设置未完成，请刷新查看各模型状态后重试。"
+            debugLog("autoStop", error)
+          } finally {
+            quotaCache.clear()
+            autoStopRunning = false
+          }
+        })()
+        return { message: "已开始后台设置用完即停，稍后刷新可查看结果。" }
       },
       async loader(getAuth) {
         const auth = await getAuth()
