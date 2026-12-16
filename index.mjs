@@ -19,7 +19,7 @@ const CLI_VERSION = "2.22.0"
 const CLI_TIMEOUT = 120_000
 const CLI_INSTALL_TIMEOUT = 10 * 60 * 1000
 const CLI_LOGIN_TIMEOUT = 10 * 60 * 1000
-const CLI_LOGIN_URL_TIMEOUT = 90_000
+const CLI_LOGIN_URL_TIMEOUT = 20_000
 const CLI_LOGIN_WAIT_TIMEOUT = 180_000
 const CLI_LOGIN_CONFIRM_WAIT = 20_000
 const LOGIN_SETTLE_GRACE = 15_000
@@ -954,7 +954,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   }
 
   async function runCli(args, runOptions = {}) {
-    const command = await cliPath()
+    const command = await cliPath(runOptions.signal)
     const result = await cliRunner(command.file, [...command.args, ...args], {
       cwd: cliWorkdir,
       env: cliEnv(),
@@ -982,7 +982,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return json
   }
 
-  async function findCli() {
+  async function findCli(signal) {
     const base = splitCliCommand(cliCommand)
     if (!base) return null
     const candidates = []
@@ -1004,11 +1004,13 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
     for (const candidate of candidates) {
       for (const invocation of await cliInvocations(candidate, ["--version"])) {
+        signal?.throwIfAborted()
         try {
           const result = await cliRunner(invocation.file, invocation.args, {
             cwd: cliWorkdir,
             env: cliEnv(),
             timeout: 30_000,
+            signal,
           })
           if (result.code !== 0) continue
           const version = text(result.stdout).match(/\d+\.\d+\.\d+/)?.[0] ?? ""
@@ -1136,12 +1138,10 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     throw cliError(installFailureText(failures), { code: "cli-install-failed" })
   }
 
-  async function cliPath({ allowInstall = false } = {}) {
+  async function cliPath(signal) {
+    signal?.throwIfAborted()
     if (cli.path) return cli.path
-    let found = await findCli()
-    if (!found && allowInstall) {
-      found = await beginInstall()
-    }
+    const found = await findCli(signal)
     if (!found) {
       throw (
         cli.installError ??
@@ -1184,7 +1184,14 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   async function cliReady() {
     if (cli.path) return true
     if (cli.installing) return false
-    const found = await findCli()
+    const deadline = AbortSignal.timeout(10_000)
+    let found
+    try {
+      found = await findCli(deadline)
+    } catch (error) {
+      if (deadline.aborted) throw cliError("检查百炼 CLI 版本超时，请在运行 Magpie 的环境执行 bl --version。", { code: "cli-timeout" })
+      throw error
+    }
     if (!found) return false
     cli.path = found
     return true
@@ -1211,9 +1218,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     )
   }
 
-  async function authStatus(signal) {
+  async function authStatus(signal, timeout) {
     try {
-      return await runCliJson(["auth", "status"], { signal })
+      return await runCliJson(["auth", "status"], { signal, timeout })
     } catch (error) {
       if (isLoginError(error)) return { authenticated: false }
       throw error
@@ -1238,7 +1245,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return entry.href
   }
 
-  async function startLogin(fresh = false) {
+  async function startLogin(fresh = false, signal) {
     if (login.pending && login.child && !fresh) return true
     if (login.child) {
       closeCallbackServer()
@@ -1248,7 +1255,8 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         // The process may have exited already.
       }
     }
-    const command = await cliPath({ allowInstall: true })
+    const command = await cliPath(signal)
+    signal?.throwIfAborted()
     login.pending = true
     login.url = ""
     login.output = ""
@@ -1258,7 +1266,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const generation = ++login.generation
     let child
     try {
-      child = spawnCli(command.file, [...command.args, "auth", "login", "--oauth", "--no-browser", "--output", "json"], {
+      child = spawnCli(command.file, [...command.args, "auth", "login", "--oauth", "--no-browser", "--output", "text"], {
         cwd: cliWorkdir,
         env: cliEnv(),
         windowsHide: true,
@@ -1433,12 +1441,17 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return authorizePrompt(reopen ? "已重新尝试打开浏览器。如果仍然没有弹出，请手动打开上面的链接。" : "")
   }
 
-  async function waitForLoginUrl() {
-    const started = now()
-    while (!login.url && login.pending && now() - started < CLI_LOGIN_URL_TIMEOUT) {
-      await sleep(LOGIN_POLL_INTERVAL)
+  async function waitForLoginUrl(signal) {
+    const child = login.child
+    const deadline = Date.now() + CLI_LOGIN_URL_TIMEOUT
+    try {
+      while (!login.url && child && child === login.child && Date.now() < deadline) {
+        await sleep(LOGIN_POLL_INTERVAL, signal)
+      }
+      return Boolean(child && child === login.child && login.url)
+    } finally {
+      if (child && child === login.child && (!login.url || signal?.aborted)) child.kill()
     }
-    return Boolean(login.url)
   }
 
   async function listenForCallback() {
@@ -2051,12 +2064,24 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     type: "oauth",
     label: "在客户端浏览器授权",
     ask: askInstall,
-    async authorize() {
-      if (await signedIn()) {
-        return { url: "", instructions: "使用已登录的百炼账号。", method: "auto", callback: (_, { signal } = {}) => finishClientLogin(signal) }
+    async authorize(_inputs, { signal } = {}) {
+      if (cli.installing) return { type: "failed", error: "百炼 CLI 正在安装，请返回查看安装结果。" }
+      const deadline = AbortSignal.timeout(15_000)
+      const startup = signal ? AbortSignal.any([signal, deadline]) : deadline
+      let stage = "检查 CLI 和登录状态"
+      try {
+        const status = await authStatus(startup, 10_000)
+        if (hasConsoleAuth(status)) {
+          return { url: "", instructions: "使用已登录的百炼账号。", method: "auto", callback: (_, { signal } = {}) => finishClientLogin(signal) }
+        }
+        stage = "获取阿里云授权链接"
+        await startLogin(true, startup)
+        if (!(await waitForLoginUrl(startup))) return { type: "failed", error: "百炼 CLI 未返回可用的授权链接。请在 Magpie 所在环境运行 bl auth login --oauth --no-browser 检查登录，完成后可返回选择 API Key。" }
+      } catch (error) {
+        if (signal?.aborted) throw error
+        if (deadline.aborted || error?.code === "cli-timeout") return { type: "failed", error: `${stage}超时。请在运行 Magpie 的环境检查 bl --version 和 bl auth status --output json；若均正常，可运行 bl auth login --oauth --no-browser 完成授权。` }
+        return { type: "failed", error: failureMessage(error) }
       }
-      await startLogin(true)
-      if (!(await waitForLoginUrl())) return { type: "failed", error: "无法获取百炼 OAuth 登录链接，请重新登录。" }
       const target = new URL(login.url)
       if (target.origin !== "https://signin.aliyun.com" || !target.searchParams.get("state")) {
         return { type: "failed", error: "未收到有效的阿里云授权链接，请重新登录。" }

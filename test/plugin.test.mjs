@@ -754,6 +754,36 @@ test("asks to install the CLI before starting OAuth when it is missing", async (
   assert.equal(prompt.options[0].value, "install")
   assert.match(prompt.message, /安装/)
   assert.ok(prompt.message.includes(_internal.cliInstallDirs()[0]))
+  const direct = await auth.methods.find((method) => method.type === "oauth").authorize()
+  assert.equal(direct.type, "failed")
+  assert.match(direct.error, /没有找到 bailian CLI/)
+})
+
+test("cancelling while waiting for a browser URL stops the CLI", async () => {
+  loggedIn = false
+  let killed = false
+  const controller = new AbortController()
+  const { auth } = await hooks({ spawn() {
+    const child = new EventEmitter()
+    child.kill = () => { killed = true; child.emit("close", null) }
+    setImmediate(() => controller.abort())
+    return child
+  } })
+  const method = auth.methods.find((entry) => entry.type === "oauth")
+  await assert.rejects(method.authorize(undefined, { signal: controller.signal }), { name: "AbortError" })
+  assert.equal(killed, true)
+})
+
+test("OAuth startup reports a status probe timeout without launching a browser", async () => {
+  const { auth } = await hooks({ runCli: async (_file, args, options) => {
+    assert.ok(options.signal)
+    if (args.includes("--version")) return { code: 0, stdout: "2.22.0" }
+    assert.deepEqual(args.slice(0, 2), ["auth", "status"])
+    throw Object.assign(new Error("timeout"), { code: "cli-timeout" })
+  }, spawn: () => assert.fail("must not launch on status timeout") })
+  const result = await auth.methods.find((entry) => entry.type === "oauth").authorize()
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /检查 CLI 和登录状态超时/)
 })
 
 test("client OAuth retry replaces the old CLI session", async () => {
