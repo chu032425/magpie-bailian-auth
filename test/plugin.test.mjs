@@ -278,10 +278,53 @@ test("reopens the browser without starting a second login", async () => {
   assert.equal(prompts.length, spawned)
 })
 
-test("offers the paste fallback when the callback port is taken", async () => {
+test("passes Windows OAuth URLs as data, not shell code", () => {
+  const url = "https://signin.aliyun.com/oauth2/v1/auth?scope=%2Finternal%2Fbailian&state=a-b_c&redirect_uri=http%3A%2F%2F127.0.0.1"
+  const [primary, fallback] = _internal.browserCommands(url, "win32")
+  assert.equal(primary.file, "powershell.exe")
+  assert.equal(primary.env.MAGPIE_BAILIAN_LOGIN_URL, url)
+  assert.ok(!primary.args.join(" ").includes(url))
+  assert.deepEqual(fallback.args, ["url.dll,FileProtocolHandler", url])
+})
+
+test("container OAuth hands Magpie the URL and accepts only the matching loopback callback", async () => {
   loggedIn = false
-  const { auth } = await hooks({ listen: async () => false })
+  const { auth } = await hooks({
+    listen: () => assert.fail("should not bind a container port"),
+    openBrowser: () => assert.fail("should not launch a container browser"),
+  })
+  const method = auth.methods.find((entry) => entry.type === "oauth")
+  assert.equal(await method.ask({}), null)
+  const flow = await method.authorize()
+  assert.equal(flow.method, "code")
+  assert.equal(flow.url, "https://signin.aliyun.com/oauth2/v1/auth?client_id=test&state=state")
+  const callback = "http://127.0.0.1:12345/oauth/callback?code=sample&state="
+  assert.equal((await flow.callback(callback + "wrong")).type, "failed")
+  loggedIn = true
+  const result = await flow.callback(callback + "state")
+  assert.match(result.error, /选择 API Key/)
+  assert.equal((await auth.methods[0].ask({})).key, "keyId")
+})
+
+test("client OAuth reuses a signed-in CLI and verifies a single usable key", async () => {
+  const key = FULL_KEY + "-long-enough"
+  cliHandlers.set("console call", () => gateway({ items: [keyRow({ key })] }))
+  const { auth } = await hooks({ fetch: async (_url, init) => {
+    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${key}`)
+    return json({ data: [] })
+  } })
+  const flow = await auth.methods.find((entry) => entry.type === "oauth").authorize()
+  assert.equal(flow.method, "auto")
+  assert.equal(flow.url, "")
+  assert.equal((await flow.callback()).key, key)
+})
+
+test("still opens the browser when the callback port is taken", async () => {
+  loggedIn = false
+  const opened = []
+  const { auth } = await hooks({ listen: async () => false, openBrowser: async (url) => { opened.push(url); return true } })
   const prompt = await auth.methods[0].ask({})
+  assert.equal(opened.length, 1)
   assert.equal(prompt.type, "password")
   assert.equal(prompt.key, "oauthCallback")
   assert.match(prompt.message, /12345/)

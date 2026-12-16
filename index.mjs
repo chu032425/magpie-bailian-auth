@@ -768,15 +768,15 @@ function failureMessage(error) {
   return text(error?.message) || "请求失败"
 }
 
-// browserCommands is how to hand url to the desktop's browser, tried in
-// order. On Windows rundll32 takes the URL as a single argument, so a %
-// or & in it survives; cmd's start (what bailian-cli itself uses) is the
-// fallback for machines where rundll32's handler is missing.
 function browserCommands(url, platform = process.platform) {
   if (platform === "win32") {
     return [
+      {
+        file: "powershell.exe",
+        args: ["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:MAGPIE_BAILIAN_LOGIN_URL"],
+        env: { MAGPIE_BAILIAN_LOGIN_URL: url },
+      },
       { file: "rundll32.exe", args: ["url.dll,FileProtocolHandler", url] },
-      { file: "cmd.exe", args: ["/d", "/v:off", "/s", "/c", `"start "" "${url.replaceAll('"', '""')}"`] },
     ]
   }
   if (platform === "darwin") return [{ file: "open", args: [url] }]
@@ -1203,10 +1203,10 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       }
     }
     const listening = await listenImpl()
-    if (!listening) {
-      return pastePrompt("本地回调端口 12345 被占用，授权后请把浏览器地址栏的完整 URL 粘贴到这里。")
-    }
     const opened = await openBrowserImpl(login.url)
+    if (!listening) {
+      return pastePrompt(`${opened ? "已尝试打开授权页。" : "请手动打开下面的授权链接。"}本地回调端口 12345 不可用，授权后请粘贴完整回调 URL。`)
+    }
     if (!opened) {
       return pastePrompt("没能自动打开浏览器，请手动打开下面的链接。")
     }
@@ -1289,7 +1289,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       try {
         const child = spawn(command.file, command.args, {
           windowsHide: true,
-          windowsVerbatimArguments: process.platform === "win32",
+          env: command.env ? { ...process.env, ...command.env } : process.env,
           stdio: "ignore",
         })
         child.on("error", (error) => {
@@ -1726,24 +1726,29 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
+  async function askInstall(inputs = {}) {
+    if (await cliReady()) return null
+    if (!text(inputs.installCli)) return installPrompt()
+    if (!cli.installing) {
+      cli.installError = null
+      beginInstall()
+    }
+    if (!(await cliReady())) {
+      await Promise.race([cli.installing ?? sleep(1000), sleep(20_000)])
+      if (!(await cliReady())) return installPrompt()
+    }
+    return null
+  }
+
+  const selectKeyLabel = "选择 API Key（本机登录或已授权）"
   const method = {
     type: "api",
     keyless: true,
-    label: "阿里云 OAuth（bailian CLI）",
-    labels: { zh: "阿里云 OAuth（bailian CLI）", "zh-TW": "阿里雲 OAuth（bailian CLI）" },
+    label: selectKeyLabel,
+    labels: { zh: selectKeyLabel, "zh-TW": "選擇 API Key（本機登入或已授權）" },
     async ask(inputs = {}) {
-      const installChoice = text(inputs.installCli)
-      if (!(await cliReady())) {
-        if (!installChoice) return installPrompt()
-        if (!cli.installing) {
-          cli.installError = null
-          beginInstall()
-        }
-        if (!(await cliReady())) {
-          await Promise.race([cli.installing ?? sleep(1000), sleep(20_000)])
-          if (!(await cliReady())) return installPrompt()
-        }
-      }
+      const install = await askInstall(inputs)
+      if (install) return install
       const callback = text(inputs.oauthCallback)
       const ready = text(inputs.oauthReady)
       if (!(await signedIn())) {
@@ -1817,6 +1822,51 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     authorize,
   }
 
+  async function finishClientLogin(signal) {
+    const keys = (await getKeys(signal, true)).filter((key) => !key.blocked)
+    if (!keys.length) return { type: "failed", error: "已完成阿里云授权，但没有可用的 API Key。请先在百炼控制台创建或启用 Key。" }
+    if (keys.length !== 1 || isMaskedKey(keys[0].key)) {
+      return { type: "failed", error: `阿里云授权已保存。请选择登录方式“${selectKeyLabel}”完成 Key 设置，无需再次授权。` }
+    }
+    return authorize({ keyId: keys[0].id }, { signal })
+  }
+
+  const clientBrowserMethod = {
+    type: "oauth",
+    label: "在客户端浏览器授权",
+    ask: askInstall,
+    async authorize() {
+      if (await signedIn()) {
+        return { url: "", instructions: "使用已登录的百炼账号。", method: "auto", callback: (_, { signal } = {}) => finishClientLogin(signal) }
+      }
+      await startLogin()
+      if (!(await waitForLoginUrl())) return { type: "failed", error: "无法获取百炼 OAuth 登录链接，请重新登录。" }
+      const target = new URL(login.url)
+      if (target.origin !== "https://signin.aliyun.com" || !target.searchParams.get("state")) {
+        return { type: "failed", error: "未收到有效的阿里云授权链接，请重新登录。" }
+      }
+      const child = login.child
+      return {
+        url: login.url,
+        instructions: "在浏览器完成阿里云授权后，即使页面无法访问，也请复制地址栏中的完整回调 URL，粘贴回 Magpie。",
+        method: "code",
+        async callback(value, { signal } = {}) {
+          let callback
+          try {
+            callback = new URL(text(value))
+          } catch {}
+          if (callback?.origin !== CALLBACK_ORIGIN || callback.pathname !== CALLBACK_PATH || !callback.searchParams.get("code") || callback.searchParams.get("state") !== target.searchParams.get("state")) {
+            return { type: "failed", error: "回调 URL 无效或不属于本次登录，请重新授权。" }
+          }
+          if (!child || child !== login.child || !submitLoginUrl(callback.href) || !(await waitForLogin(signal))) {
+            return { type: "failed", error: "百炼 CLI 未完成本次登录，请重新授权。" }
+          }
+          return finishClientLogin(signal)
+        },
+      }
+    },
+  }
+
   return {
     async config(cfg) {
       cfg.provider ??= {}
@@ -1859,7 +1909,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       provider: PROVIDER,
       icon: ICON,
       maxConcurrency: 8,
-      methods: [method],
+      methods: [method, clientBrowserMethod],
       same(a, b) {
         if (!a || !b || a.type !== b.type) return false
         const aUid = text(a.metadata?.uid)
@@ -1931,6 +1981,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 export default { id: PROVIDER, server: BailianAuthPlugin }
 
 export const _internal = {
+  browserCommands,
   cliInstallDir,
   installCandidates,
   installFailureText,
