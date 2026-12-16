@@ -342,17 +342,30 @@ test("preserves the complete CLI error, hint, line endings and exit code", async
   assert.equal(result.error, diagnostic)
 })
 
-test("client OAuth reuses a signed-in CLI and verifies a single usable key", async () => {
+test("client OAuth starts a fresh session instead of reusing a signed-in CLI", async () => {
   const key = FULL_KEY + "-long-enough"
   cliHandlers.set("console call", () => gateway({ items: [keyRow({ key })] }))
-  const { auth } = await hooks({ fetch: async (_url, init) => {
-    assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${key}`)
-    return json({ data: [] })
-  } })
+  const homes = []
+  const { auth } = await hooks({
+    bailianHome: "/legacy/bailian",
+    spawn(file, args, options) {
+      homes.push(options?.env?.BAILIAN_CONFIG_DIR || "")
+      return fakeSpawn([])(file, args)
+    },
+    fetch: async (_url, init) => {
+      assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${key}`)
+      return json({ data: [] })
+    },
+  })
   const flow = await auth.methods.find((entry) => entry.type === "oauth").authorize()
-  assert.equal(flow.method, "auto")
-  assert.equal(flow.url, "")
-  assert.equal((await flow.callback()).key, key)
+  assert.equal(flow.method, "code")
+  assert.match(flow.url, /signin\.aliyun/)
+  assert.equal(homes.length, 1)
+  assert.notEqual(homes[0], "/legacy/bailian")
+  assert.match(homes[0], /bailian-accounts/)
+  const result = await flow.callback("http://127.0.0.1:12345/oauth/callback?code=sample&state=state")
+  assert.equal(result.key, key)
+  assert.match(result.metadata.cliHome, /bailian-accounts/)
 })
 
 test("still opens the browser when the callback port is taken", async () => {
@@ -408,6 +421,18 @@ test("authorizes with the CLI workspace endpoint and verifies the key", async ()
   assert.equal(result.metadata.anthropicURL, `https://${ENDPOINT}/apps/anthropic`)
   assert.equal(result.metadata.loginMethod, "oauth")
   assert.equal(result.metadata.keyId, "900001")
+})
+
+test("keeps several keys from one account as separate logins", async () => {
+  const { auth } = await hooks()
+  const first = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
+  const second = await auth.methods[0].authorize({ keyId: "900002", fullKey: FULL_KEY_2 })
+  assert.equal(first.type, "success")
+  assert.equal(second.type, "success")
+  assert.equal(first.metadata.uid, "bailian:900001")
+  assert.equal(second.metadata.uid, "bailian:900002")
+  assert.equal(first.metadata.cliHome, second.metadata.cliHome)
+  assert.equal(auth.same(first, second), false)
 })
 
 test("key verification does not expose transport diagnostics in the login prompt", async () => {
@@ -649,6 +674,23 @@ test("returns signIn expired when the CLI reports a logged-out session", async (
   assert.equal(card.signIn, "expired")
 })
 
+test("reads quota through the account's own CLI home", async () => {
+  const homes = []
+  const { auth } = await hooks({ runCli: async (_file, args, options) => {
+    calls.push(args)
+    if (args.includes("--version")) return { code: 0, stdout: "2.22.0", stderr: "" }
+    const name = args.slice(0, 2).join(" ")
+    if (name === "auth status" || name === "usage free") homes.push(options?.env?.BAILIAN_CONFIG_DIR || "")
+    const handler = cliHandlers.get(name)
+    if (!handler) return { code: 1, stdout: "", stderr: `unexpected: ${args.join(" ")}` }
+    return { code: 0, stdout: JSON.stringify(await handler(args)), stderr: "" }
+  } })
+  const account = { type: "api", key: FULL_KEY, metadata: { keyId: "900001", cliHome: "/accounts/bailian-b" } }
+  const card = await auth.usage(async () => account)
+  assert.ok(card.windows.length)
+  assert.deepEqual([...new Set(homes)], ["/accounts/bailian-b"])
+})
+
 test("loads the models catalog with the saved base URL and key", async () => {
   const { provider } = await hooks()
   const models = await provider.models({}, {
@@ -812,16 +854,16 @@ test("cancelling while waiting for a browser URL stops the CLI", async () => {
   assert.equal(killed, true)
 })
 
-test("OAuth startup reports a status probe timeout without launching a browser", async () => {
-  const { auth } = await hooks({ runCli: async (_file, args, options) => {
-    assert.ok(options.signal)
+test("OAuth startup skips the old session probe and starts a fresh login", async () => {
+  const seen = []
+  const { auth } = await hooks({ runCli: async (_file, args) => {
+    seen.push(args)
     if (args.includes("--version")) return { code: 0, stdout: "2.22.0" }
-    assert.deepEqual(args.slice(0, 2), ["auth", "status"])
-    throw Object.assign(new Error("timeout"), { code: "cli-timeout" })
-  }, spawn: () => assert.fail("must not launch on status timeout") })
-  const result = await auth.methods.find((entry) => entry.type === "oauth").authorize()
-  assert.equal(result.type, "failed")
-  assert.match(result.error, /检查 CLI 和登录状态超时/)
+    return { code: 0, stdout: JSON.stringify({ authenticated: true, methods: { console: true } }) }
+  } })
+  const flow = await auth.methods.find((entry) => entry.type === "oauth").authorize()
+  assert.equal(flow.method, "code")
+  assert.ok(!seen.some((args) => args.slice(0, 2).join(" ") === "auth status"))
 })
 
 test("client OAuth retry replaces the old CLI session", async () => {

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { spawn } from "node:child_process"
 import { access, mkdir, readFile, writeFile } from "node:fs/promises"
 import http from "node:http"
@@ -976,11 +976,48 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     typeof options.openBrowser === "function" ? options.openBrowser : (url) => openBrowser(url)
   const listenImpl = typeof options.listen === "function" ? options.listen : listenForCallback
   const cli = { path: null, installing: null, installError: null }
-  const login = { child: null, url: "", pending: false, generation: 0, output: "", exitCode: null, exited: false }
+  const lastHomeFile =
+    !injectedRunner && userHome() ? path.join(userHome(), ".magpie", "bailian-last-home") : ""
+  let lastLoginHome = homeDir
+  if (lastHomeFile) {
+    try {
+      lastLoginHome = text(await readFile(lastHomeFile, "utf8")) || homeDir
+    } catch {
+      // No previous login home.
+    }
+  }
+  const login = { child: null, url: "", pending: false, generation: 0, output: "", exitCode: null, exited: false, home: homeDir }
 
-  function cliEnv() {
+  function accountHome(auth) {
+    return text(auth?.metadata?.cliHome) || homeDir
+  }
+
+  // Each sign-in gets its own CLI config dir, so adding an account never
+  // reuses the previous account's OAuth session.
+  async function newLoginHome() {
+    const base = userHome()
+    if (!base) return homeDir
+    const dir = path.join(base, ".magpie", "bailian-accounts", randomUUID())
+    await mkdir(dir, { recursive: true })
+    return dir
+  }
+
+  // The API-key method reuses the most recent sign-in, so remember it across
+  // restarts and an account can keep adding more of its own keys.
+  async function rememberLoginHome(home) {
+    lastLoginHome = home
+    if (!lastHomeFile) return
+    try {
+      await mkdir(path.dirname(lastHomeFile), { recursive: true })
+      await writeFile(lastHomeFile, `${home}\n`, "utf8")
+    } catch {
+      // Remembering the home is best-effort.
+    }
+  }
+
+  function cliEnv(home = homeDir) {
     const env = { ...process.env }
-    if (homeDir) env.BAILIAN_CONFIG_DIR = homeDir
+    if (home) env.BAILIAN_CONFIG_DIR = home
     return env
   }
 
@@ -988,7 +1025,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const command = await cliPath(runOptions.signal)
     const result = await cliRunner(command.file, [...command.args, ...args], {
       cwd: cliWorkdir,
-      env: cliEnv(),
+      env: cliEnv(runOptions.home),
       timeout: runOptions.timeout ?? CLI_TIMEOUT,
       signal: runOptions.signal,
       input: runOptions.input,
@@ -1236,9 +1273,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     )
   }
 
-  async function authStatus(signal, timeout) {
+  async function authStatus(signal, timeout, home = lastLoginHome) {
     try {
-      return await runCliJson(["auth", "status"], { signal, timeout })
+      return await runCliJson(["auth", "status"], { signal, timeout, home })
     } catch (error) {
       if (isLoginError(error)) return { authenticated: false }
       throw error
@@ -1263,7 +1300,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return entry.href
   }
 
-  async function startLogin(fresh = false, signal) {
+  async function startLogin(fresh = false, signal, home = lastLoginHome) {
     if (login.pending && login.child && !fresh) return true
     if (login.child) {
       closeCallbackServer()
@@ -1281,12 +1318,13 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     login.exitCode = null
     login.exited = false
     login.inputFailed = false
+    login.home = text(home) || homeDir
     const generation = ++login.generation
     let child
     try {
       child = spawnCli(command.file, [...command.args, "auth", "login", "--oauth", "--no-browser", "--output", "text"], {
         cwd: cliWorkdir,
-        env: cliEnv(),
+        env: cliEnv(login.home),
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
       })
@@ -1372,13 +1410,13 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
-  async function ensureLogin(signal) {
-    if (await signedIn()) return
+  async function ensureLogin(signal, home = lastLoginHome) {
+    if (await signedIn(home)) return
     throw expired("百炼登录已过期，请重新登录")
   }
 
-  async function signedIn() {
-    const status = await authStatus(undefined)
+  async function signedIn(home = lastLoginHome) {
+    const status = await authStatus(undefined, undefined, home)
     return hasConsoleAuth(status)
   }
 
@@ -1386,7 +1424,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const started = Date.now()
     let closedAt = 0
     for (;;) {
-      const status = await authStatus(signal).catch(() => null)
+      const status = await authStatus(signal, undefined, login.home).catch(() => null)
       signal?.throwIfAborted()
       if (hasConsoleAuth(status)) return true
       if (login.inputFailed || (login.exited && login.exitCode !== 0)) return false
@@ -1434,11 +1472,11 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
-  async function beginAuthorize({ reopen = false } = {}) {
-    const status = await authStatus(undefined)
+  async function beginAuthorize({ reopen = false, home = lastLoginHome } = {}) {
+    const status = await authStatus(undefined, undefined, home)
     if (hasConsoleAuth(status)) return null
     if (!(login.pending && login.child)) {
-      await startLogin()
+      await startLogin(false, undefined, home)
       if (!(await waitForLoginUrl())) {
         throw cliError(login.output || "无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
       }
@@ -1599,8 +1637,8 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
-  async function listQuotaRows(signal) {
-    const json = await runCliJson(["usage", "free", "--all"], { signal })
+  async function listQuotaRows(signal, home = lastLoginHome) {
+    const json = await runCliJson(["usage", "free", "--all"], { signal, home })
     const list = Array.isArray(json) ? json : Array.isArray(json?.quotas) ? json.quotas : []
     const rows = []
     for (const item of list) {
@@ -1656,8 +1694,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const hit = quotaCache.get(cacheKey)
     if (hit && now() - hit.at < QUOTA_TTL) return { auth, rows: hit.rows }
 
-    await ensureLogin(signal)
-    const rows = await listQuotaRows(signal)
+    const home = accountHome(auth)
+    await ensureLogin(signal, home)
+    const rows = await listQuotaRows(signal, home)
     quotaCache.set(cacheKey, { at: now(), rows })
     return { auth, rows }
   }
@@ -1807,30 +1846,30 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
-  async function listWorkspaces(signal) {
-    const json = await runCliJson(["workspace", "list"], { signal })
+  async function listWorkspaces(signal, home = lastLoginHome) {
+    const json = await runCliJson(["workspace", "list"], { signal, home })
     const list = Array.isArray(json) ? json : Array.isArray(json?.workspaces) ? json.workspaces : []
     return list.map(mapWorkspace).filter((item) => item.workspaceId || item.endpoint)
   }
 
-  async function getWorkspaces(signal, force = false) {
-    const cacheKey = "workspaces"
+  async function getWorkspaces(signal, force = false, home = lastLoginHome) {
+    const cacheKey = `workspaces:${home}`
     const hit = workspacesCache.get(cacheKey)
     if (!force && hit && now() - hit.at < KEYS_TTL) return hit.value
-    const value = await listWorkspaces(signal)
+    const value = await listWorkspaces(signal, home)
     workspacesCache.set(cacheKey, { at: now(), value })
     return value
   }
 
-  async function listKeys(signal) {
-    await ensureLogin(signal)
+  async function listKeys(signal, home = lastLoginHome) {
+    await ensureLogin(signal, home)
     const items = []
     const seen = new Set()
     for (let page = 1; page <= MAX_PAGES; page++) {
       const data = { reqDTO: { pageNo: page, pageSize: PAGE_SIZE } }
       const json = await runCliJson(
         ["console", "call", "--api", LIST_KEYS_API, "--data", JSON.stringify(data)],
-        { signal },
+        { signal, home },
       )
       const payload = businessPayload(json)
       const pageItems = keyItems(payload)
@@ -1853,16 +1892,16 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return items
   }
 
-  async function getKeys(signal, force = false) {
-    const cacheKey = "keys"
+  async function getKeys(signal, force = false, home = lastLoginHome) {
+    const cacheKey = `keys:${home}`
     const hit = keysCache.get(cacheKey)
     if (!force && hit && now() - hit.at < KEYS_TTL) return hit.value
-    const value = await listKeys(signal)
+    const value = await listKeys(signal, home)
     keysCache.set(cacheKey, { at: now(), value })
     return value
   }
 
-  async function getKeyDetail(keyId, signal) {
+  async function getKeyDetail(keyId, signal, home = lastLoginHome) {
     for (const data of [
       { reqDTO: { apiKeyId: keyId } },
       { reqDTO: { id: keyId } },
@@ -1872,7 +1911,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       try {
         const json = await runCliJson(
           ["console", "call", "--api", GET_KEY_API, "--data", JSON.stringify(data)],
-          { signal },
+          { signal, home },
         )
         const item = keyItems(businessPayload(json))[0]
         if (item) return mapKey(item)
@@ -1883,12 +1922,12 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return null
   }
 
-  async function resolveBaseURL(key, signal) {
+  async function resolveBaseURL(key, signal, home = lastLoginHome) {
     let endpoint = key.endpoint
     let workspaceName = key.workspaceName
     let workspaces = []
     try {
-      workspaces = await getWorkspaces(signal)
+      workspaces = await getWorkspaces(signal, false, home)
     } catch (error) {
       if (isLoginError(error)) throw error
       debugLog("workspaces", error)
@@ -1904,7 +1943,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       }
     }
     if (!endpoint) {
-      const detail = await getKeyDetail(key.id, signal)
+      const detail = await getKeyDetail(key.id, signal, home)
       if (detail) {
         endpoint = detail.endpoint
         workspaceName = workspaceName || detail.workspaceName
@@ -1919,18 +1958,18 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
-  async function authorize(inputs, { signal } = {}) {
+  async function authorize(inputs, { signal } = {}, home = lastLoginHome) {
     try {
-      await ensureLogin(signal)
-      const keys = await getKeys(signal)
+      await ensureLogin(signal, home)
+      const keys = await getKeys(signal, false, home)
       const keyId = text(inputs?.keyId)
       if (!keyId) return { type: "failed", error: "请选择要使用的百炼 API Key" }
       let key = keys.find((item) => item.id === keyId)
-      if (!key) key = await getKeyDetail(keyId, signal)
+      if (!key) key = await getKeyDetail(keyId, signal, home)
       if (!key) return { type: "failed", error: "选择的 API Key 已不存在，请重新登录" }
 
       const fullKey = cleanKey(text(inputs?.fullKey) || key.key)
-      const resolved = await resolveBaseURL(key, signal)
+      const resolved = await resolveBaseURL(key, signal, home)
       await verifyApiKey(resolved.baseURL, fullKey, signal)
 
       const label = accountLabel(key, resolved.workspaceName)
@@ -1951,6 +1990,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           endpoint: resolved.endpoint,
           baseURL: resolved.baseURL,
           anthropicURL: resolved.anthropicURL,
+          cliHome: home,
           uid,
           parentUid: key.parentUid,
           name: label,
@@ -2065,13 +2105,13 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     authorize,
   }
 
-  async function finishClientLogin(signal) {
-    const keys = (await getKeys(signal, true)).filter((key) => !key.blocked)
+  async function finishClientLogin(signal, home = lastLoginHome) {
+    const keys = (await getKeys(signal, true, home)).filter((key) => !key.blocked)
     if (!keys.length) return { type: "failed", error: "已完成阿里云授权，但没有可用的 API Key。请先在百炼控制台创建或启用 Key。" }
     if (keys.length !== 1 || isMaskedKey(keys[0].key)) {
       return { type: "failed", error: `阿里云授权已保存。请选择登录方式“${selectKeyLabel}”完成 Key 设置，无需再次授权。` }
     }
-    return authorize({ keyId: keys[0].id }, { signal })
+    return authorize({ keyId: keys[0].id }, { signal }, home)
   }
 
   const clientBrowserMethod = {
@@ -2082,14 +2122,12 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       if (cli.installing) return { type: "failed", error: "百炼 CLI 正在安装，请返回查看安装结果。" }
       const deadline = AbortSignal.timeout(15_000)
       const startup = signal ? AbortSignal.any([signal, deadline]) : deadline
-      let stage = "检查 CLI 和登录状态"
+      let stage = "获取阿里云授权链接"
+      let home
       try {
-        const status = await authStatus(startup, 10_000)
-        if (hasConsoleAuth(status)) {
-          return { url: "", instructions: "使用已登录的百炼账号。", method: "auto", callback: (_, { signal } = {}) => finishClientLogin(signal) }
-        }
-        stage = "获取阿里云授权链接"
-        await startLogin(true, startup)
+        home = await newLoginHome()
+        await rememberLoginHome(home)
+        await startLogin(true, startup, home)
         if (!(await waitForLoginUrl(startup))) return { type: "failed", error: login.exited && !login.url ? cliLoginErrorText(login.output) : "百炼 CLI 未返回可用的授权链接。请在 Magpie 所在环境运行 bl auth login --oauth --no-browser 检查登录，完成后可返回选择 API Key。" }
       } catch (error) {
         if (signal?.aborted) throw error
@@ -2125,7 +2163,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           if (!(await waitForLogin(signal))) {
             return { type: "failed", error: cliLoginErrorText(login.output) }
           }
-          return finishClientLogin(signal)
+          return finishClientLogin(signal, home)
         },
       }
     },
@@ -2218,8 +2256,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         autoStopResult = status
         void (async () => {
           try {
-            await ensureLogin()
-            const keys = await getKeys(undefined, true)
+            const home = accountHome(auth)
+            await ensureLogin(undefined, home)
+            const keys = await getKeys(undefined, true, home)
             const key = keys.find((item) => item.id === auth.metadata.keyId)
             if (!key || (auth.metadata.workspaceId && key.workspaceId !== auth.metadata.workspaceId)) {
               status.message = "当前 CLI 账号与卡片不匹配，未修改设置。"
@@ -2227,7 +2266,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
             }
             const args = ["usage", "freetier", "--all", "--on", "--yes"]
             if (key.workspaceId) args.push("--workspace-id", key.workspaceId)
-            const results = await runCliJson(args, { timeout: 10 * 60_000 })
+            const results = await runCliJson(args, { timeout: 10 * 60_000, home })
             status.message = Array.isArray(results) && !results.length ? "没有需要设置的免费模型。" : "用完即停已设置完成。"
           } catch (error) {
             status.message = failureMessage(error)

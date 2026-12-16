@@ -74,7 +74,7 @@ Magpie 的登录界面只显示一个通用的“正在开始登录…”，没�
 
 Windows 上插件通过 PowerShell 的 `Start-Process` 调用系统默认浏览器，授权链接作为环境变量传入，不经过命令行解析，保留 `%`、`&` 等字符。若启动失败，再尝试 `rundll32`；macOS 用 `open`，Linux 用 `xdg-open`。
 
-登录凭据由 `bailian-cli` 保存在 `~/.bailian`（可用 `BAILIAN_CONFIG_DIR` 改写）。CLI 会自行使用 OAuth refresh token 和临时 STS 续期，插件不再保存 Cookie。
+登录凭据由 `bailian-cli` 按账号分开保存：本机登录使用 `~/.bailian`（可用 `BAILIAN_CONFIG_DIR` 改写），每次用「在客户端浏览器授权」新增账号时会新建 `~/.magpie/bailian-accounts/<id>`，因此不会复用上一个账号的会话，多账号可以共存。CLI 会自行使用 OAuth refresh token 和临时 STS 续期，插件不再保存 Cookie。
 
 ### 关于“自动刷新”
 
