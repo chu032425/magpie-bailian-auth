@@ -633,6 +633,18 @@ test("deduplicates accounts by uid, keyId, then key", async () => {
   assert.equal(auth.same({ type: "api", key: "a" }, { type: "api", key: "b" }), false)
 })
 
+test("card enables free-tier auto-stop only on click and for the selected workspace", async () => {
+  const { auth } = await hooks()
+  const getAuth = async () => ({ key: FULL_KEY, metadata: { keyId: "900001", workspaceId: WORKSPACE_ID } })
+  const card = await auth.usage(getAuth)
+  const [button] = card.actions
+  assert.match(button.confirm, /额度耗尽/)
+  assert.ok(!calls.some((args) => args.includes("freetier")))
+  cliHandlers.set("usage freetier", () => [{}])
+  assert.match((await auth.action(getAuth, null, { id: button.id })).message, /已设为/)
+  assert.deepEqual(calls.find((args) => args.includes("freetier")), ["usage", "freetier", "--all", "--on", "--yes", "--workspace-id", WORKSPACE_ID, "--output", "json"])
+})
+
 test("installs the CLI under the user's home, not the global npm prefix", () => {
   const dir = _internal.cliInstallDir("/home/tester")
   assert.equal(dir, path.join("/home/tester", ".magpie", "bailian-cli"))
@@ -678,4 +690,18 @@ test("asks to install the CLI before starting OAuth when it is missing", async (
   assert.equal(prompt.key, "installCli")
   assert.equal(prompt.options[0].value, "install")
   assert.match(prompt.message, /安装/)
+  assert.ok(prompt.message.includes(_internal.cliInstallDirs()[0]))
+})
+
+test("client OAuth retry replaces the old CLI session", async () => {
+  loggedIn = false
+  const { auth, prompts } = await hooks()
+  const method = auth.methods.find((entry) => entry.type === "oauth")
+  const first = await method.authorize()
+  const second = await method.authorize()
+  assert.equal(prompts.length, 2)
+  assert.equal(second.method, "code")
+  const stale = await first.callback("http://127.0.0.1:12345/oauth/callback?code=sample&state=state")
+  assert.equal(stale.type, "failed")
+  assert.match(stale.error, /登录进程已结束/)
 })

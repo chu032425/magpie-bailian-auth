@@ -22,7 +22,7 @@ const CLI_LOGIN_TIMEOUT = 10 * 60 * 1000
 const CLI_LOGIN_URL_TIMEOUT = 90_000
 const CLI_LOGIN_WAIT_TIMEOUT = 180_000
 const CLI_LOGIN_CONFIRM_WAIT = 20_000
-const LOGIN_SETTLE_GRACE = 3_000
+const LOGIN_SETTLE_GRACE = 15_000
 const LOGIN_POLL_INTERVAL = 500
 const CALLBACK_HOST = "127.0.0.1"
 const CALLBACK_PORT = 12345
@@ -31,6 +31,7 @@ const CALLBACK_ORIGIN = `http://${CALLBACK_HOST}:${CALLBACK_PORT}`
 const TIMEOUT = 20_000
 const KEYS_TTL = 5 * 60 * 1000
 const QUOTA_TTL = 60 * 1000
+const AUTO_STOP_ACTION = "enable-free-auto-stop"
 const PAGE_SIZE = 100
 const MAX_PAGES = 100
 const CATALOG_PAGE_SIZE = 100
@@ -130,6 +131,23 @@ function cliInstallDir(home = userHome()) {
   return home ? path.join(home, ".magpie", "bailian-cli") : ""
 }
 
+function cliInstallDirs() {
+  const dirs = []
+  const add = (dir) => {
+    const value = text(dir)
+    if (value && !dirs.includes(value)) dirs.push(value)
+  }
+  add(process.env.BAILIAN_CLI_DIR)
+  add(cliInstallDir())
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    add(path.join(process.env.LOCALAPPDATA, "magpie", "bailian-cli"))
+  }
+  if (process.platform !== "win32" && process.env.XDG_DATA_HOME) {
+    add(path.join(process.env.XDG_DATA_HOME, "magpie", "bailian-cli"))
+  }
+  return dirs
+}
+
 function installCandidates(dir, bunPath = "") {
   const list = []
   const add = (file, args, local = false) => {
@@ -176,7 +194,10 @@ async function whichCommand(command, extraDirs = []) {
   if (/[\\/]/.test(raw)) return (await fileExists(raw)) ? raw : ""
 
   const dirs = [...extraDirs, ...String(process.env.PATH ?? "").split(path.delimiter)]
-  const extensions = process.platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""]
+  const pathExt = process.platform === "win32"
+    ? String(process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";").map((item) => item.trim().toLowerCase()).filter(Boolean)
+    : []
+  const extensions = process.platform === "win32" ? [...new Set([".exe", ".cmd", ".bat", ...pathExt, ""])] : [""]
   for (const dir of dirs) {
     if (!dir) continue
     for (const extension of extensions) {
@@ -196,33 +217,87 @@ async function cliScriptFromShim(file) {
     return ""
   }
   const base = path.dirname(file)
-  for (const match of raw.matchAll(/"?%~dp0([^"\r\n]+?\.(?:mjs|cjs|js))"?/gi)) {
-    const relative = match[1].replace(/^[\\/]+/, "").replace(/[\\/]+/g, path.sep)
-    const candidate = path.resolve(base, relative)
-    if (await fileExists(candidate)) return candidate
+  const patterns = [
+    /"?%~dp0([^"\r\n]+?\.(?:mjs|cjs|js))"?/gi,
+    /"?%dp0%([^"\r\n]+?\.(?:mjs|cjs|js))"?/gi,
+  ]
+  for (const pattern of patterns) {
+    for (const match of raw.matchAll(pattern)) {
+      const relative = match[1].replace(/^[\\/]+/, "").replace(/[\\/]+/g, path.sep)
+      const candidate = path.resolve(base, relative)
+      if (await fileExists(candidate)) return candidate
+    }
   }
   return ""
 }
 
-async function resolveCliCommand(command) {
+function isJsRuntime(file) {
+  const base = path.basename(String(file ?? "")).toLowerCase()
+  if (/bun/.test(base)) return true
+  if (!/node/.test(base)) return false
+  const major = Number(String(process.versions.node ?? "").split(".")[0])
+  return !Number.isFinite(major) || major >= 18
+}
+
+async function cliInvocations(command, extraArgs = []) {
   const file = text(command?.file)
-  const args = Array.isArray(command?.args) ? command.args : []
-  if (!file) return command
+  const args = [...(Array.isArray(command?.args) ? command.args : []), ...extraArgs]
+  if (!file) return []
+  const list = []
+  const add = (runtime, runtimeArgs, baseRuntimeArgs, extra = {}) => {
+    if (!runtime) return
+    const key = `${runtime}\u0000${runtimeArgs.join("\u0000")}\u0000${extra.windowsVerbatimArguments ? "v" : ""}`
+    if (list.some((item) => item.key === key)) return
+    list.push({ key, file: runtime, args: runtimeArgs, baseArgs: baseRuntimeArgs, ...extra })
+  }
   if (/\.(?:mjs|cjs|js)$/i.test(file)) {
-    return { file: process.execPath, args: [file, ...args] }
+    const baseArgs = [file, ...(Array.isArray(command?.args) ? command.args : [])]
+    if (isJsRuntime(process.execPath)) add(process.execPath, [file, ...args], baseArgs)
+    for (const runtime of ["node", "bun"]) {
+      const located = await whichCommand(runtime)
+      if (located) add(located, [file, ...args], baseArgs)
+    }
+    if (!list.length) add(process.execPath, [file, ...args], baseArgs)
+    return list.map(({ key, ...item }) => item)
   }
   if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(file)) {
     const script = await cliScriptFromShim(file)
-    if (script) return { file: process.execPath, args: [script, ...args] }
+    const base = Array.isArray(command?.args) ? command.args : []
+    if (script) return cliInvocations({ file: script, args: base }, extraArgs)
+    return []
   }
-  return { file, args }
+  add(file, args, Array.isArray(command?.args) ? command.args : [])
+  return list.map(({ key, ...item }) => item)
+}
+
+async function resolveCliCommand(command) {
+  const invocations = await cliInvocations(command)
+  return invocations[0] ?? command
 }
 
 async function runProcess(command, args, options = {}) {
   const timeout = Number.isFinite(options.timeout) ? options.timeout : CLI_TIMEOUT
   const { signal, input } = options
   const located = /[\\/]/.test(command) ? command : (await whichCommand(command)) || command
-  const invocation = await resolveCliCommand({ file: located, args })
+  const invocations = await cliInvocations({ file: located, args })
+  let lastError = null
+  for (const invocation of invocations) {
+    try {
+      return await runProcessOnce(invocation, { ...options, timeout, signal, input })
+    } catch (error) {
+      if (isCliMissing(error) || error?.code === "EINVAL") {
+        lastError = error
+        continue
+      }
+      throw error
+    }
+  }
+  throw lastError ?? Object.assign(new Error(`无法启动 ${command}`), { code: "ENOENT" })
+}
+
+function runProcessOnce(invocation, options) {
+  const timeout = Number.isFinite(options.timeout) ? options.timeout : CLI_TIMEOUT
+  const { signal, input } = options
   return new Promise((resolve, reject) => {
     let child
     try {
@@ -230,6 +305,7 @@ async function runProcess(command, args, options = {}) {
         cwd: options.cwd,
         env: options.env ?? process.env,
         windowsHide: true,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
         stdio: ["pipe", "pipe", "pipe"],
       })
     } catch (error) {
@@ -285,22 +361,61 @@ async function runProcess(command, args, options = {}) {
   })
 }
 
-function parseCliJson(output) {
+function parseCliJsonObjects(output) {
   const raw = String(output ?? "").trim()
-  if (!raw) return null
-  try {
-    return JSON.parse(raw)
-  } catch {
-    // The CLI may print a banner before the payload.
+  if (!raw) return []
+  const tryParse = (value) => {
+    try {
+      const parsed = JSON.parse(value)
+      return parsed && typeof parsed === "object" ? parsed : null
+    } catch {
+      return null
+    }
   }
+  const direct = tryParse(raw)
+  if (direct) return [direct]
+  const objects = []
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith("{")) continue
+    const parsed = tryParse(trimmed)
+    if (parsed) objects.push(parsed)
+  }
+  if (objects.length) return objects
   const start = raw.indexOf("{")
-  const end = raw.lastIndexOf("}")
-  if (start < 0 || end <= start) return null
-  try {
-    return JSON.parse(raw.slice(start, end + 1))
-  } catch {
-    return null
+  if (start < 0) return []
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let index = start; index < raw.length; index++) {
+    const char = raw[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (char === "\\") escaped = true
+      else if (char === '"') inString = false
+      continue
+    }
+    if (char === '"') inString = true
+    else if (char === "{") depth++
+    else if (char === "}") {
+      depth--
+      if (depth === 0) {
+        const parsed = tryParse(raw.slice(start, index + 1))
+        if (parsed) return [parsed]
+        break
+      }
+    }
   }
+  return []
+}
+
+function parseCliJson(output) {
+  const objects = parseCliJsonObjects(output)
+  if (!objects.length) return null
+  const result = objects.find(
+    (item) => !(item && typeof item === "object" && !Array.isArray(item) && Object.keys(item).length === 1 && "warning" in item),
+  )
+  return result ?? objects[objects.length - 1]
 }
 
 function cliFailure(output) {
@@ -356,6 +471,7 @@ function isLoginError(error) {
 
 function hasConsoleAuth(status) {
   if (!status || typeof status !== "object") return false
+  if (status.authenticated === false) return false
   const methods = status.methods
   if (methods && typeof methods === "object") {
     return methods.console === true
@@ -364,7 +480,7 @@ function hasConsoleAuth(status) {
   if (status.console && typeof status.console === "object") return true
   if (status.aliyun_oauth?.console_enabled === true) return true
   if (status.console_enabled === true) return true
-  return status.authenticated === true
+  return false
 }
 
 function dataV2Of(json) {
@@ -826,7 +942,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     typeof options.openBrowser === "function" ? options.openBrowser : (url) => openBrowser(url)
   const listenImpl = typeof options.listen === "function" ? options.listen : listenForCallback
   const cli = { path: null, installing: null, installError: null }
-  const login = { child: null, url: "", pending: false, generation: 0 }
+  const login = { child: null, url: "", pending: false, generation: 0, output: "", exitCode: null, exited: false }
 
   function cliEnv() {
     const env = { ...process.env }
@@ -836,13 +952,30 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
   async function runCli(args, runOptions = {}) {
     const command = await cliPath()
-    const result = await cliRunner(command.file, [...command.args, ...args], {
-      cwd: cliWorkdir,
-      env: cliEnv(),
-      timeout: runOptions.timeout ?? CLI_TIMEOUT,
-      signal: runOptions.signal,
-      input: runOptions.input,
-    })
+    const invocations = [{ file: command.file, args: [...command.args, ...args] }]
+    let result
+    let lastError = null
+    for (const invocation of invocations) {
+      try {
+        result = await cliRunner(invocation.file, invocation.args, {
+          cwd: cliWorkdir,
+          env: cliEnv(),
+          timeout: runOptions.timeout ?? CLI_TIMEOUT,
+          signal: runOptions.signal,
+          input: runOptions.input,
+        })
+        lastError = null
+        break
+      } catch (error) {
+        if (isCliMissing(error) || error?.code === "EINVAL") {
+          lastError = error
+          continue
+        }
+        throw error
+      }
+    }
+    if (lastError) throw lastError
+    if (!result) throw cliError("无法启动 bailian CLI", { code: "cli-not-found" })
     const combined = `${result.stdout ?? ""}\n${result.stderr ?? ""}`
     const failure = cliFailure(combined)
     if (failure) throw failure
@@ -865,61 +998,94 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   async function findCli() {
     const base = splitCliCommand(cliCommand)
     if (!base) return null
-    const located = base.args.length
-      ? base.file
-      : explicitCli
-        ? (await whichCommand(base.file, cliSearchDirs())) || (injectedRunner ? base.file : "")
-        : (await managedCliScript()) ||
-          (await whichCommand(base.file, cliSearchDirs())) ||
-          (injectedRunner ? base.file : "")
-    if (!located) return null
-    const command = await resolveCliCommand({ file: located, args: base.args })
-    try {
-      const result = await cliRunner(command.file, [...command.args, "--version"], {
-        cwd: cliWorkdir,
-        env: cliEnv(),
-        timeout: 30_000,
-      })
-      if (result.code !== 0) return null
-      const version = text(result.stdout).match(/\d+\.\d+\.\d+/)?.[0] ?? ""
-      return { ...command, version }
-    } catch (error) {
-      if (isCliMissing(error) || error?.code === "cli-timeout") return null
-      throw error
+    const candidates = []
+    const add = (file, args = []) => {
+      if (!file || candidates.some((item) => item.file === file && item.args.join("\u0000") === args.join("\u0000"))) return
+      candidates.push({ file, args })
     }
+    if (base.args.length) {
+      add(base.file, base.args)
+    } else if (injectedRunner) {
+      add(base.file)
+    } else if (explicitCli) {
+      const located = await whichCommand(base.file, cliSearchDirs())
+      if (located) add(located)
+    } else {
+      for (const script of await managedCliScripts()) add(script)
+      const located = await whichCommand(base.file, cliSearchDirs())
+      if (located) add(located)
+    }
+    for (const candidate of candidates) {
+      for (const invocation of await cliInvocations(candidate, ["--version"])) {
+        try {
+          const result = await cliRunner(invocation.file, invocation.args, {
+            cwd: cliWorkdir,
+            env: cliEnv(),
+            timeout: 30_000,
+          })
+          if (result.code !== 0) continue
+          const version = text(result.stdout).match(/\d+\.\d+\.\d+/)?.[0] ?? ""
+          return { file: invocation.file, args: invocation.baseArgs, version }
+        } catch (error) {
+          if (error?.name === "AbortError") throw error
+          debugLog("cli.find", error)
+        }
+      }
+    }
+    return null
   }
 
   async function managedCliScript() {
-    if (injectedRunner) return ""
-    const script = cliInstallScript()
-    return script && (await fileExists(script)) ? script : ""
+    return (await managedCliScripts())[0] ?? ""
+  }
+
+  async function managedCliScripts() {
+    if (injectedRunner) return []
+    const scripts = []
+    for (const dir of cliInstallDirs()) {
+      const script = cliInstallScript(dir)
+      if (script && !scripts.includes(script) && (await fileExists(script))) scripts.push(script)
+    }
+    return scripts
   }
 
   function cliSearchDirs() {
     const dirs = []
-    const installDir = cliInstallDir()
-    if (installDir) {
-      dirs.push(path.join(installDir, "node_modules", ".bin"))
-      dirs.push(path.join(installDir, "node_modules", "bailian-cli", "dist"))
+    const add = (dir) => {
+      if (dir && !dirs.includes(dir)) dirs.push(dir)
     }
-    if (process.env.PNPM_HOME) dirs.push(process.env.PNPM_HOME)
+    for (const installDir of cliInstallDirs()) {
+      add(path.join(installDir, "node_modules", ".bin"))
+      add(path.join(installDir, "node_modules", "bailian-cli", "dist"))
+    }
+    if (process.env.PNPM_HOME) add(process.env.PNPM_HOME)
     if (process.env.LOCALAPPDATA) {
-      dirs.push(path.join(process.env.LOCALAPPDATA, "pnpm"))
-      dirs.push(path.join(process.env.LOCALAPPDATA, "pnpm", "bin"))
+      add(path.join(process.env.LOCALAPPDATA, "pnpm"))
+      add(path.join(process.env.LOCALAPPDATA, "pnpm", "bin"))
+      add(path.join(process.env.LOCALAPPDATA, "npm"))
     }
-    if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, "npm"))
-    if (process.env.BUN_INSTALL) dirs.push(path.join(process.env.BUN_INSTALL, "bin"))
+    if (process.env.APPDATA) {
+      add(path.join(process.env.APPDATA, "npm"))
+      add(path.join(process.env.APPDATA, "pnpm"))
+    }
+    if (process.env.BUN_INSTALL) add(path.join(process.env.BUN_INSTALL, "bin"))
+    const home = userHome()
+    if (home) {
+      add(path.join(home, ".bun", "bin"))
+      add(path.join(home, ".local", "bin"))
+      add(path.join(home, ".npm-global", "bin"))
+    }
+    if (process.env.VOLTA_HOME) add(path.join(process.env.VOLTA_HOME, "bin"))
+    if (process.env.NVM_SYMLINK) add(process.env.NVM_SYMLINK)
     return dirs
   }
 
-  function cliInstallScript() {
-    const dir = cliInstallDir()
+  function cliInstallScript(dir = cliInstallDir()) {
     return dir ? path.join(dir, "node_modules", "bailian-cli", "dist", "bailian.mjs") : ""
   }
 
-  function installEnv(local) {
+  function installEnv(local, dir = cliInstallDir()) {
     const env = cliEnv()
-    const dir = cliInstallDir()
     if (local && dir) {
       env.NPM_CONFIG_PREFIX = dir
       env.NPM_CONFIG_CACHE = path.join(dir, ".npm-cache")
@@ -931,25 +1097,54 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
   async function installCli() {
     const failures = []
-    const dir = cliInstallDir()
-    const bun = text(process.env.BUN_INSTALL) ? path.join(process.env.BUN_INSTALL, "bin", "bun") : ""
-    for (const candidate of installCandidates(dir, bun)) {
+    const bun = text(process.env.BUN_INSTALL)
+      ? path.join(process.env.BUN_INSTALL, "bin", process.platform === "win32" ? "bun.exe" : "bun")
+      : ""
+    const candidates = []
+    const add = (candidate) => {
+      if (!candidate.file) return
+      const key = `${candidate.file}\u0000${candidate.args.join("\u0000")}\u0000${candidate.dir ?? ""}`
+      if (candidates.some((item) => item.key === key)) return
+      candidates.push({ ...candidate, key })
+    }
+    for (const dir of cliInstallDirs()) {
+      add({ file: "npm", args: ["install", "--prefix", dir, "--no-fund", "--no-audit", CLI_PACKAGE], local: true, dir })
+      add({ file: "pnpm", args: ["add", "--dir", dir, CLI_PACKAGE], local: true, dir })
+    }
+    for (const candidate of installCandidates("", bun)) add({ ...candidate, dir: "" })
+    add({ file: bun || "bun", args: ["add", "-g", CLI_PACKAGE], dir: "" })
+    for (const candidate of candidates) {
       try {
-        if (candidate.local && dir) {
-          await mkdir(dir, { recursive: true })
-          await ensurePackageManifest(dir)
+        cli.installTarget = candidate.dir || "全局安装目录"
+        if (candidate.local && candidate.dir) {
+          await mkdir(candidate.dir, { recursive: true })
+          await ensurePackageManifest(candidate.dir)
         }
         const located =
           (await whichCommand(candidate.file, cliSearchDirs())) || (injectedRunner ? candidate.file : "")
         if (!located) continue
-        const command = await resolveCliCommand({ file: located, args: candidate.args })
-        const result = await cliRunner(command.file, command.args, {
-          cwd: cliWorkdir,
-          env: installEnv(candidate.local),
-          timeout: CLI_INSTALL_TIMEOUT,
-        })
-        if (result.code === 0) return true
-        failures.push(text(result.stderr) || text(result.stdout))
+        for (const invocation of await cliInvocations({ file: located, args: candidate.args })) {
+          try {
+            const result = await cliRunner(invocation.file, invocation.args, {
+              cwd: cliWorkdir,
+              env: installEnv(candidate.local, candidate.dir),
+              timeout: CLI_INSTALL_TIMEOUT,
+            })
+            if (result.code !== 0) {
+              failures.push(text(result.stderr) || text(result.stdout))
+              continue
+            }
+            const found = await findCli()
+            if (found) {
+              cli.path = found
+              return true
+            }
+            failures.push(`安装命令已结束，但没有找到可运行的 bailian CLI（${candidate.dir || "全局安装"}）`)
+          } catch (error) {
+            if (isCliMissing(error)) continue
+            failures.push(error?.message ?? String(error))
+          }
+        }
       } catch (error) {
         if (isCliMissing(error)) continue
         failures.push(error?.message ?? String(error))
@@ -986,7 +1181,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           if (found) cli.path = found
           else if (!cli.installError) {
             cli.installError = cliError(
-              `安装完成但没有找到 bailian CLI，请运行：${manualInstallCommand()}`,
+              "安装完成但没有找到 bailian CLI。",
               { code: "cli-install-failed" },
             )
           }
@@ -1023,11 +1218,11 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         { code: "cli-install-failed" },
       )
     }
-    return findCli()
+    return cli.path
   }
 
   function manualInstallCommand() {
-    const dir = cliInstallDir()
+    const dir = cliInstallDirs()[0]
     return dir
       ? `npm install --prefix "${dir}" ${CLI_PACKAGE}`
       : `npm install -g ${CLI_PACKAGE}`
@@ -1062,11 +1257,22 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return ""
   }
 
-  async function startLogin() {
-    if (login.pending) return true
+  async function startLogin(fresh = false) {
+    if (login.pending && login.child && !fresh) return true
+    if (login.child) {
+      closeCallbackServer()
+      try {
+        login.child.kill("SIGKILL")
+      } catch {
+        // The process may have exited already.
+      }
+    }
     const command = await cliPath({ allowInstall: true })
     login.pending = true
     login.url = ""
+    login.output = ""
+    login.exitCode = null
+    login.exited = false
     const generation = ++login.generation
     let child
     try {
@@ -1082,18 +1288,19 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       throw cliError("无法启动百炼 CLI 登录进程", { code: "cli-login-failed" })
     }
     login.child = child
-    let output = ""
     const collect = (chunk) => {
-      output += chunk.toString()
+      login.output = `${login.output}${chunk.toString()}`.slice(-32_768)
       if (!login.url) {
-        const url = oauthUrlOf(output)
+        const url = oauthUrlOf(login.output)
         if (url) login.url = url
       }
     }
     child.stdout?.on("data", collect)
     child.stderr?.on("data", collect)
-    const finish = () => {
+    const finish = (code) => {
       if (generation !== login.generation) return
+      login.exitCode = typeof code === "number" ? code : null
+      login.exited = true
       login.pending = false
       login.child = null
       closeCallbackServer()
@@ -1113,6 +1320,14 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       }
     }, CLI_LOGIN_TIMEOUT).unref?.()
     return true
+  }
+
+  function cliLoginErrorText(output) {
+    if (/invalid_grant|code is invalid/i.test(output)) return "授权码无效、已使用或已过期，请重新授权并使用新回调地址。"
+    if (/access_denied|authorization was denied/i.test(output)) return "授权被拒绝，请检查阿里云授权页面。"
+    if (/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed/i.test(output)) return "无法连接授权服务，请检查 Magpie 所在环境的网络和代理。"
+    const status = output.match(/\bHTTP ([45]\d\d)\b/)
+    return status ? `授权服务返回 HTTP ${status[1]}。` : ""
   }
 
   function submitLoginUrl(value) {
@@ -1152,7 +1367,8 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       if (hasConsoleAuth(status)) return true
       if (!login.pending) {
         closedAt ||= Date.now()
-        if (Date.now() - closedAt >= LOGIN_SETTLE_GRACE) return false
+        const grace = login.exitCode === 0 ? LOGIN_SETTLE_GRACE : Math.min(LOGIN_SETTLE_GRACE, 5_000)
+        if (Date.now() - closedAt >= grace) return false
       }
       if (Date.now() - started >= timeout) return false
       await sleep(LOGIN_POLL_INTERVAL, signal)
@@ -1328,14 +1544,15 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   }
 
   function installPrompt() {
+    const target = cli.installing ? cli.installTarget || cliInstallDirs()[0] : cliInstallDirs()[0]
     const startedAt = cli.installStartedAt
     const installing = Boolean(cli.installing)
     const seconds = startedAt ? Math.max(0, Math.round((now() - startedAt) / 1000)) : 0
     const message = cli.installError
-      ? `${failureMessage(cli.installError)} 请在终端运行：${manualInstallCommand()}`
+      ? failureMessage(cli.installError)
       : installing
-        ? `正在安装 bailian CLI（阿里云百炼命令行），已用时 ${seconds} 秒。安装到 ~/.magpie/bailian-cli，不需要管理员权限。安装完成后点“继续登录”。`
-        : "首次登录需要安装 bailian CLI（阿里云百炼命令行）。安装到 ~/.magpie/bailian-cli，不需要管理员权限，点“开始安装”即可。"
+        ? `正在安装 bailian CLI，已用时 ${seconds} 秒。当前目标：${target}。安装完成后点“继续登录”。`
+        : `首次登录需要安装 bailian CLI。优先安装到 ${target}，点“开始安装”即可。`
     return {
       type: "select",
       key: "installCli",
@@ -1562,6 +1779,11 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
     return {
       plan: "阿里百炼 · 免费额度",
+      actions: [{
+        id: AUTO_STOP_ACTION,
+        label: "用完即停",
+        confirm: "将当前工作空间所有符合条件的免费模型设为用完自动关闭？免费额度耗尽后，请求将失败，不再转为按量计费。",
+      }],
       user: text(auth?.metadata?.name) || text(auth?.metadata?.email) || "阿里百炼",
       renew: "off",
       windows,
@@ -1839,13 +2061,14 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       if (await signedIn()) {
         return { url: "", instructions: "使用已登录的百炼账号。", method: "auto", callback: (_, { signal } = {}) => finishClientLogin(signal) }
       }
-      await startLogin()
+      await startLogin(true)
       if (!(await waitForLoginUrl())) return { type: "failed", error: "无法获取百炼 OAuth 登录链接，请重新登录。" }
       const target = new URL(login.url)
       if (target.origin !== "https://signin.aliyun.com" || !target.searchParams.get("state")) {
         return { type: "failed", error: "未收到有效的阿里云授权链接，请重新登录。" }
       }
       const child = login.child
+      if (!child) return { type: "failed", error: "百炼 CLI 登录进程已结束，请重新授权。" }
       return {
         url: login.url,
         instructions: "请在下方“验证码”框中粘贴完整回调地址，不要只填 code。完成阿里云授权后，即使页面无法访问，也请复制浏览器地址栏里的整个 URL（含 code 和 state）。",
@@ -1858,8 +2081,20 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           if (callback?.origin !== CALLBACK_ORIGIN || callback.pathname !== CALLBACK_PATH || !callback.searchParams.get("code") || callback.searchParams.get("state") !== target.searchParams.get("state")) {
             return { type: "failed", error: "回调地址无效或不属于本次登录。请重新授权，并粘贴含 code 和 state 的完整回调地址。" }
           }
-          if (!child || child !== login.child || !submitLoginUrl(callback.href) || !(await waitForLogin(signal))) {
-            return { type: "failed", error: "百炼 CLI 未完成本次登录，请重新授权。" }
+          callback.hash = ""
+          if (!child || child !== login.child || !submitLoginUrl(callback.href)) {
+            const detail = cliLoginErrorText(login.output)
+            return {
+              type: "failed",
+              error: detail ? `百炼 CLI 未能接收回调：${detail}` : "百炼 CLI 登录进程已结束，请重新授权。",
+            }
+          }
+          if (!(await waitForLogin(signal))) {
+            const detail = cliLoginErrorText(login.output)
+            return {
+              type: "failed",
+              error: detail ? `百炼 CLI 未完成本次登录：${detail}` : "百炼 CLI 未完成本次登录，请重新授权。",
+            }
           }
           return finishClientLogin(signal)
         },
@@ -1944,6 +2179,25 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           }
         }
       },
+      async action(getAuth, _provider, { id, signal } = {}) {
+        if (id !== AUTO_STOP_ACTION) throw new BailianError("未知的额度卡片操作")
+        const auth = await getAuth()
+        if (!auth?.metadata?.keyId) throw new BailianError("未能确认卡片账号，请重新登录。")
+        await ensureLogin(signal)
+        const keys = await getKeys(signal, true)
+        const key = keys.find((item) => item.id === auth.metadata.keyId)
+        if (!key || (auth.metadata.workspaceId && key.workspaceId !== auth.metadata.workspaceId)) {
+          throw new BailianError("当前 CLI 账号与卡片不匹配，未修改设置。")
+        }
+        const args = ["usage", "freetier", "--all", "--on", "--yes"]
+        if (key.workspaceId) args.push("--workspace-id", key.workspaceId)
+        try {
+          const results = await runCliJson(args, { signal })
+          return { message: Array.isArray(results) && !results.length ? "没有需要设置的免费模型。" : "免费模型已设为用完自动关闭。" }
+        } finally {
+          quotaCache.clear()
+        }
+      },
       async loader(getAuth) {
         const auth = await getAuth()
         if (!auth) return {}
@@ -1983,6 +2237,11 @@ export default { id: PROVIDER, server: BailianAuthPlugin }
 export const _internal = {
   browserCommands,
   cliInstallDir,
+  cliInstallDirs,
+  cliInvocations,
+  cliScriptFromShim,
+  hasConsoleAuth,
   installCandidates,
   installFailureText,
+  parseCliJson,
 }

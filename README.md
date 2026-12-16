@@ -45,7 +45,7 @@ Magpie 的登录界面只显示一个通用的“正在开始登录…”，没�
 - 安装完成后点“继续登录”，就会进入 OAuth 授权
 - 安装失败时提示里会给出原因（例如没有写权限、连不上 npm registry）和一条可复制的手动安装命令
 
-安装位置固定为当前用户目录下的 `~/.magpie/bailian-cli`，不需要 `root` 或管理员权限，也不会写入 `/usr/local/lib/node_modules`。如果用户目录不可写或没有 `npm`，插件会再尝试全局 `pnpm` / `npm` / Bun；全部失败才报错。
+安装提示显示 **Magpie 运行环境中的实际路径**。默认优先使用当前用户的 `.magpie/bailian-cli`，可通过 `BAILIAN_CLI_DIR` 指定优先目录。Windows 还会尝试 `%LOCALAPPDATA%\magpie\bailian-cli`，设置了 `XDG_DATA_HOME` 的系统还会尝试其下的 `magpie/bailian-cli`。用户级安装不可用时才尝试全局安装；只有 CLI 通过版本探测才算成功。
 
 版本固定为 `2.22.0` 是有意的：插件依赖该版本的 `bl usage free`、`bl workspace list` 和 `bl console call` 输出格式，避免上游升级后字段变化导致额度或模型列表读不出来。需要换版本时改 `CLI_PACKAGE`，或用 `BAILIAN_CLI` 指向自己安装的 CLI。
 
@@ -111,6 +111,8 @@ https://<workspaceId>.cn-beijing.maas.aliyuncs.com
 保存登录前，插件会请求 `<Base URL>/models` 验证 Key 和工作空间是否匹配。
 
 ## 免费额度和模型
+
+在额度卡片上点击「用完即停」并确认，可为当前工作空间符合条件的免费模型开启用完即停。仅查看或刷新卡片不会修改设置。
 
 额度来自 `bl usage free --all --output json`。CLI 返回的字段是 `quotaInitTotal`（总量）、`quotaTotal`（剩余）、`quotaStatus` 和 `quotaValidityPeriod`；插件同时兼容 `total` / `remaining` 等写法。只有同时满足以下条件的模型才会放进 Magpie：
 
