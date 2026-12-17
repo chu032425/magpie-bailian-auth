@@ -14,6 +14,10 @@ const DEFAULT_ENDPOINT = "dashscope.aliyuncs.com"
 const DEFAULT_BASE_URL = `https://${DEFAULT_ENDPOINT}/compatible-mode/v1`
 const LIST_KEYS_API = "zeldaEasy.bailian-dash-workspace.api-key.listApiKeys4Agent"
 const GET_KEY_API = "zeldaEasy.bailian-dash-workspace.api-key.getApiKey4Agent"
+const LIST_WORKSPACES_API = "zeldaEasy.bailian-dash-workspace.space.listMyWorkSpaces"
+const CREATE_KEY_API = "zeldaEasy.bailian-dash-workspace.api-key.createApiKey4AgentV4"
+const CREATE_KEY_ID = "__create_bailian_api_key__"
+const CREATE_KEY_DESCRIPTION = "Magpie"
 const CLI_PACKAGE = "bailian-cli@2.22.0"
 const CLI_VERSION = "2.22.0"
 const CLI_TIMEOUT = 120_000
@@ -92,15 +96,26 @@ function cleanKey(raw) {
 
 function isMaskedKey(value) {
   const key = text(value)
-  return !key || /[*•…]/.test(key) || key.length < 16
+  return !key || /[*•…]|\.{3,}/.test(key) || key.length < 16
 }
 
 function maskKey(value) {
   const key = text(value)
   if (!key) return ""
-  if (/[*•…]/.test(key)) return key
+  if (/[*•…]|\.{3,}/.test(key)) return key.replace(/\.{3,}/g, "…")
   if (key.length <= 12) return `${key.slice(0, 3)}****`
   return `${key.slice(0, 5)}****${key.slice(-4)}`
+}
+
+function maskedKeyMatches(fullKey, maskedKey) {
+  const full = text(fullKey)
+  const masked = text(maskedKey).replace(/\.{3,}/g, "…")
+  if (!full || !masked) return false
+  if (full === masked) return true
+  const match = masked.match(/^([^*•…]*)[*•…]+(.*)$/)
+  if (!match) return false
+  const [, prefix, suffix] = match
+  return (!prefix || full.startsWith(prefix)) && (!suffix || full.endsWith(suffix))
 }
 
 function combineSignals(signal) {
@@ -411,38 +426,34 @@ function parseCliJsonObjects(output) {
   const direct = tryParse(raw)
   if (direct) return [direct]
   const objects = []
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith("{")) continue
-    const parsed = tryParse(trimmed)
-    if (parsed) objects.push(parsed)
-  }
-  if (objects.length) return objects
-  const start = raw.indexOf("{")
-  if (start < 0) return []
-  let depth = 0
-  let inString = false
-  let escaped = false
-  for (let index = start; index < raw.length; index++) {
-    const char = raw[index]
-    if (inString) {
-      if (escaped) escaped = false
-      else if (char === "\\") escaped = true
-      else if (char === '"') inString = false
-      continue
-    }
-    if (char === '"') inString = true
-    else if (char === "{") depth++
-    else if (char === "}") {
-      depth--
-      if (depth === 0) {
-        const parsed = tryParse(raw.slice(start, index + 1))
-        if (parsed) return [parsed]
+  for (let start = 0; start < raw.length; start++) {
+    if (raw[start] !== "{") continue
+    let depth = 0
+    let inString = false
+    let escaped = false
+    for (let end = start; end < raw.length; end++) {
+      const char = raw[end]
+      if (inString) {
+        if (escaped) escaped = false
+        else if (char === "\\") escaped = true
+        else if (char === '"') inString = false
+        continue
+      }
+      if (char === '"') inString = true
+      else if (char === "{") depth++
+      else if (char === "}") {
+        depth--
+        if (depth !== 0) continue
+        const parsed = tryParse(raw.slice(start, end + 1))
+        if (parsed) {
+          objects.push(parsed)
+          start = end
+        }
         break
       }
     }
   }
-  return []
+  return objects
 }
 
 function parseCliJson(output) {
@@ -667,6 +678,30 @@ function mapKey(item) {
   }
 }
 
+function createdKeyInfo(json) {
+  const payload = businessPayload(json)
+  let node = payload
+  if (!firstText(payload, ["key", "apiKeyValue", "apiKey", "token"])) {
+    walk(payload, (candidate) => {
+      if (
+        node === payload &&
+        candidate &&
+        typeof candidate === "object" &&
+        !Array.isArray(candidate) &&
+        firstText(candidate, ["key", "apiKeyValue", "apiKey", "token"])
+      ) {
+        node = candidate
+      }
+    })
+  }
+  return {
+    key: firstText(node, ["key", "apiKeyValue", "apiKey", "token"]),
+    id: firstText(node, ["apikeyId", "apiKeyId", "keyId", "id", "tokenId"]),
+    workspaceId: firstText(node, ["workspace_id", "workspaceId", "workspaceID"]),
+    description: firstText(node, ["description", "desc", "name"]),
+  }
+}
+
 function mapWorkspace(item) {
   const workspaceId = String(
     item?.workspaceId ?? item?.workspace_id ?? item?.spaceId ?? item?.id ?? "",
@@ -684,6 +719,7 @@ function mapWorkspace(item) {
     workspaceName: firstText(item, ["workspaceName", "name", "agentName"]),
     endpoint,
     tenantId: String(item?.tenantId ?? ""),
+    default: item?.defaultAgent === true || item?.default === true,
   }
 }
 
@@ -965,6 +1001,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const cliWorkdir = text(options.cliWorkdir) || undefined
   const keysCache = new Map()
   const workspacesCache = new Map()
+  const workspaceScopesCache = new Map()
   const quotaCache = new Map()
   let autoStopRunning = false
   let autoStopResult = null
@@ -1861,6 +1898,122 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return value
   }
 
+  async function listWorkspaceScopes(signal, home = lastLoginHome) {
+    const collected = []
+    const seen = new Set()
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const data = { reqDTO: { pageNo: page, pageSize: PAGE_SIZE } }
+      const json = await runCliJson(
+        ["console", "call", "--api", LIST_WORKSPACES_API, "--data", JSON.stringify(data)],
+        { signal, home },
+      )
+      const payload = businessPayload(json)
+      const pageItems = Array.isArray(payload)
+        ? payload
+        : Array.isArray(payload?.list)
+          ? payload.list
+          : findArray(payload, (items) => items.some((item) => item?.workspaceId != null))
+      const list = Array.isArray(pageItems) ? pageItems : []
+      let added = 0
+      for (const item of list) {
+        const workspace = mapWorkspace(item)
+        if (!workspace.workspaceId || seen.has(workspace.workspaceId)) continue
+        seen.add(workspace.workspaceId)
+        collected.push(workspace)
+        added++
+      }
+      const total = findNumber(payload, ["total", "totalCount"])
+      if (!list.length || !added) break
+      if (total != null) {
+        if (collected.length >= total) break
+      } else if (list.length < PAGE_SIZE) {
+        break
+      }
+    }
+    return collected
+  }
+
+  async function getWorkspaceScopes(signal, force = false, home = lastLoginHome) {
+    const cacheKey = `workspace-scopes:${home}`
+    const hit = workspaceScopesCache.get(cacheKey)
+    if (!force && hit && now() - hit.at < KEYS_TTL) return hit.value
+    const value = await listWorkspaceScopes(signal, home)
+    workspaceScopesCache.set(cacheKey, { at: now(), value })
+    return value
+  }
+
+  async function createApiKey(inputs, signal, home = lastLoginHome) {
+    const selectedWorkspaceId = text(inputs?.createWorkspaceId)
+    let scopes = []
+    try {
+      scopes = await getWorkspaceScopes(signal, false, home)
+    } catch (error) {
+      if (selectedWorkspaceId) throw error
+      debugLog("createWorkspaceScopes", error)
+    }
+
+    let target = selectedWorkspaceId
+      ? scopes.find((workspace) => workspace.workspaceId === selectedWorkspaceId)
+      : scopes.find((workspace) => workspace.default) || (scopes.length === 1 ? scopes[0] : undefined)
+    if (selectedWorkspaceId && !target) {
+      throw new BailianError("无法识别所选业务空间，请重新登录后再试")
+    }
+    if (selectedWorkspaceId && !target?.tenantId) {
+      throw new BailianError("所选业务空间缺少 Console 身份，暂不能在手机上直接创建 Key")
+    }
+
+    const args = [
+      "console",
+      "call",
+      "--api",
+      CREATE_KEY_API,
+      "--data",
+      JSON.stringify({
+        reqDTO: {
+          description: CREATE_KEY_DESCRIPTION,
+          authSetModel: { authSetMode: "All" },
+        },
+      }),
+    ]
+    if (target?.tenantId) args.push("--console-switch-agent", target.tenantId)
+    const json = await runCliJson(args, { signal, home })
+    const created = createdKeyInfo(json)
+    if (!created.key || isMaskedKey(created.key)) {
+      throw new BailianError("百炼未返回新 Key 的完整明文，请到控制台确认后重试")
+    }
+    const fullKey = cleanKey(created.key)
+    const workspaceId = created.workspaceId || target?.workspaceId || selectedWorkspaceId
+    if (selectedWorkspaceId && created.workspaceId && created.workspaceId !== selectedWorkspaceId) {
+      throw new BailianError("新建 Key 不属于所选业务空间，已停止导入")
+    }
+
+    let keys = []
+    try {
+      keys = await getKeys(signal, true, home)
+    } catch (error) {
+      if (isLoginError(error)) throw error
+      debugLog("createdKeyLookup", error)
+    }
+    let key =
+      (created.id && keys.find((item) => item.id === created.id)) ||
+      keys.find((item) => {
+        if (workspaceId && item.workspaceId && item.workspaceId !== workspaceId) return false
+        return maskedKeyMatches(fullKey, item.maskedKey || item.key)
+      })
+    if (!key) {
+      key = mapKey({
+        id: created.id || `created-${digest(fullKey).slice(0, 16)}`,
+        apiKeyValue: fullKey,
+        workspace_id: workspaceId,
+        description: created.description || CREATE_KEY_DESCRIPTION,
+      })
+    }
+    return {
+      key: { ...key, key: fullKey, masked: false, maskedKey: maskKey(fullKey) },
+      fullKey,
+    }
+  }
+
   async function listKeys(signal, home = lastLoginHome) {
     await ensureLogin(signal, home)
     const items = []
@@ -1961,14 +2114,21 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   async function authorize(inputs, { signal } = {}, home = lastLoginHome) {
     try {
       await ensureLogin(signal, home)
-      const keys = await getKeys(signal, false, home)
       const keyId = text(inputs?.keyId)
       if (!keyId) return { type: "failed", error: "请选择要使用的百炼 API Key" }
-      let key = keys.find((item) => item.id === keyId)
-      if (!key) key = await getKeyDetail(keyId, signal, home)
-      if (!key) return { type: "failed", error: "选择的 API Key 已不存在，请重新登录" }
-
-      const fullKey = cleanKey(text(inputs?.fullKey) || key.key)
+      let key
+      let fullKey
+      if (keyId === CREATE_KEY_ID) {
+        const created = await createApiKey(inputs, signal, home)
+        key = created.key
+        fullKey = created.fullKey
+      } else {
+        const keys = await getKeys(signal, false, home)
+        key = keys.find((item) => item.id === keyId)
+        if (!key) key = await getKeyDetail(keyId, signal, home)
+        if (!key) return { type: "failed", error: "选择的 API Key 已不存在，请重新登录" }
+        fullKey = cleanKey(text(inputs?.fullKey) || key.key)
+      }
       const resolved = await resolveBaseURL(key, signal, home)
       await verifyApiKey(resolved.baseURL, fullKey, signal)
 
@@ -2062,29 +2222,64 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         }
       }
       const keys = await getKeys(undefined)
-      if (!keys.length) {
-        throw new BailianError("没有找到 API Key，请先在百炼控制台创建 API Key 后再登录")
-      }
-
       const keyId = text(inputs.keyId)
       if (!keyId) {
+        const options = keys.map((key) => ({
+          value: key.id,
+          label: accountLabel(key, key.workspaceName),
+          hint: [
+            key.workspaceId ? `空间 ${key.workspaceId}` : "",
+            key.maskedKey ? `Key ${key.maskedKey}` : "",
+            key.blocked ? "已禁用" : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        }))
+        options.push({
+          value: CREATE_KEY_ID,
+          label: "新建 API Key（自动导入）",
+          hint: "创建一个新 Key，不影响已有 Key",
+        })
         return {
           type: "select",
           key: "keyId",
-          message: "选择要使用的 API Key（不同工作空间的 Key 使用不同 Base URL）",
-          messages: { zh: "选择要使用的 API Key（不同工作空间的 Key 使用不同 Base URL）" },
-          options: keys.map((key) => ({
-            value: key.id,
-            label: accountLabel(key, key.workspaceName),
-            hint: [
-              key.workspaceId ? `空间 ${key.workspaceId}` : "",
-              key.maskedKey ? `Key ${key.maskedKey}` : "",
-              key.blocked ? "已禁用" : "",
-            ]
-              .filter(Boolean)
-              .join(" · "),
-          })),
+          message: keys.length
+            ? "选择要使用的百炼 API Key，或创建一个新 Key"
+            : "还没有可用的 API Key，可以直接创建一个新 Key",
+          messages: {
+            zh: keys.length
+              ? "选择要使用的百炼 API Key，或创建一个新 Key"
+              : "还没有可用的 API Key，可以直接创建一个新 Key",
+          },
+          options,
         }
+      }
+
+      if (keyId === CREATE_KEY_ID) {
+        if (!text(inputs.createWorkspaceId)) {
+          let scopes = []
+          try {
+            scopes = await getWorkspaceScopes(undefined, false)
+          } catch (error) {
+            debugLog("createWorkspaceScopes", error)
+          }
+          if (scopes.length > 1) {
+            return {
+              type: "select",
+              key: "createWorkspaceId",
+              message: "选择新建 API Key 所属的业务空间",
+              messages: { zh: "选择新建 API Key 所属的业务空间" },
+              options: scopes.map((workspace) => ({
+                value: workspace.workspaceId,
+                label: workspace.workspaceName || workspace.workspaceId,
+                hint: [workspace.workspaceId, workspace.default ? "默认空间" : ""]
+                  .filter(Boolean)
+                  .join(" · "),
+              })),
+            }
+          }
+        }
+        return null
       }
 
       const key = keys.find((item) => item.id === keyId)
@@ -2093,9 +2288,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
         return {
           type: "password",
           key: "fullKey",
-          message: `该 API Key 在控制台只显示脱敏值（${key.maskedKey || "已隐藏"}），请粘贴完整 Key。已有 Key 可在控制台点“重置”生成并复制新 Key。`,
+          message: `该 API Key 只显示脱敏值（${key.maskedKey || "已隐藏"}）。请粘贴完整 Key，或返回上一步选择“新建 API Key”。`,
           messages: {
-            zh: `该 API Key 在控制台只显示脱敏值（${key.maskedKey || "已隐藏"}），请粘贴完整 Key。已有 Key 可在控制台点“重置”生成并复制新 Key。`,
+            zh: `该 API Key 只显示脱敏值（${key.maskedKey || "已隐藏"}）。请粘贴完整 Key，或返回上一步选择“新建 API Key”。`,
           },
           placeholder: "sk-…",
         }
@@ -2107,7 +2302,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
   async function finishClientLogin(signal, home = lastLoginHome) {
     const keys = (await getKeys(signal, true, home)).filter((key) => !key.blocked)
-    if (!keys.length) return { type: "failed", error: "已完成阿里云授权，但没有可用的 API Key。请先在百炼控制台创建或启用 Key。" }
+    if (!keys.length) {
+      return { type: "failed", error: `已完成阿里云授权。请选择登录方式“${selectKeyLabel}”，再选择“新建 API Key（自动导入）”。` }
+    }
     if (keys.length !== 1 || isMaskedKey(keys[0].key)) {
       return { type: "failed", error: `阿里云授权已保存。请选择登录方式“${selectKeyLabel}”完成 Key 设置，无需再次授权。` }
     }
@@ -2327,4 +2524,7 @@ export const _internal = {
   bundledBunPath,
   installFailureText,
   parseCliJson,
+  maskedKeyMatches,
+  createdKeyInfo,
+  createKeyId: CREATE_KEY_ID,
 }

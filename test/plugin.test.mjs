@@ -8,12 +8,15 @@ const NOW = Date.parse("2026-12-15T00:00:00Z")
 const FULL_KEY = ["sk", "test", "key", "0001"].join("-")
 const FULL_KEY_2 = ["sk", "test", "key", "0002"].join("-")
 const MASKED_KEY = ["sk", "test", "****", "0003"].join("-")
+const MASKED_KEY_2 = ["sk", "test", "****", "0002"].join("-")
 const WORKSPACE_ID = "llm-test"
 const ENDPOINT = `${WORKSPACE_ID}.cn-beijing.maas.aliyuncs.com`
 
 const API = {
   keys: "zeldaEasy.bailian-dash-workspace.api-key.listApiKeys4Agent",
   key: "zeldaEasy.bailian-dash-workspace.api-key.getApiKey4Agent",
+  create: "zeldaEasy.bailian-dash-workspace.api-key.createApiKey4AgentV4",
+  workspaces: "zeldaEasy.bailian-dash-workspace.space.listMyWorkSpaces",
 }
 
 let calls
@@ -197,6 +200,15 @@ beforeEach(() => {
           })
         }
         if (api === API.key) return gateway({ items: [keyRow({ token: FULL_KEY })] })
+        if (api === API.workspaces) {
+          return gateway({
+            list: [{ workspaceId: WORKSPACE_ID, agentName: "默认业务空间", defaultAgent: true, tenantId: "12345" }],
+            total: 1,
+          })
+        }
+        if (api === API.create) {
+          return gateway({ apikeyId: "900003", key: FULL_KEY_2, workspace_id: WORKSPACE_ID })
+        }
         return gateway({})
       },
     ],
@@ -402,14 +414,167 @@ test("continues to key selection once the browser sign-in finished", async () =>
   assert.equal(prompts.length, spawned)
 })
 
+test("reuses a saved session when CLI status is pretty-printed with a warning", async () => {
+  const { auth, prompts } = await hooks({
+    runCli: async (_file, args) => {
+      calls.push(args)
+      if (args.includes("--version")) return { code: 0, stdout: "2.22.0", stderr: "" }
+      const name = args.slice(0, 2).join(" ")
+      if (name === "auth status") {
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({
+            authenticated: true,
+            console: { console_enabled: true },
+            openapi: { openapi_enabled: true },
+            aliyun_oauth: { console_enabled: true },
+          }, null, 2)}\n${JSON.stringify({ warning: "update available" })}\n`,
+          stderr: "",
+        }
+      }
+      const handler = cliHandlers.get(name)
+      if (!handler) return { code: 1, stdout: "", stderr: `unexpected: ${args.join(" ")}` }
+      return { code: 0, stdout: JSON.stringify(await handler(args)), stderr: "" }
+    },
+  })
+  const prompt = await auth.methods[0].ask({})
+  assert.equal(prompt.type, "select")
+  assert.equal(prompt.key, "keyId")
+  assert.equal(prompts.length, 0)
+})
+
 test("lists keys through the CLI console call and selects one", async () => {
   const { auth } = await hooks()
   const prompt = await auth.methods[0].ask({})
   assert.equal(prompt.type, "select")
   assert.equal(prompt.options[0].value, "900001")
-  assert.equal(prompt.options.length, 2)
+  assert.equal(prompt.options.length, 3)
+  assert.equal(prompt.options.at(-1).value, _internal.createKeyId)
   assert.ok(calls.some((args) => args.includes("--api") && args.includes(API.keys)))
   assert.ok(calls.some((args) => args.includes(JSON.stringify({ reqDTO: { pageNo: 2, pageSize: 100 } }))))
+})
+
+test("offers to create the first API key when none exist", async () => {
+  cliHandlers.set("console call", (args) => {
+    const api = args[args.indexOf("--api") + 1]
+    if (api === API.keys) return gateway({ items: [], total: 0 })
+    if (api === API.workspaces) return gateway({ list: [], total: 0 })
+    return gateway({})
+  })
+  const { auth } = await hooks()
+  const prompt = await auth.methods[0].ask({})
+  assert.equal(prompt.type, "select")
+  assert.equal(prompt.options.length, 1)
+  assert.equal(prompt.options[0].value, _internal.createKeyId)
+  assert.match(prompt.message, /创建一个新 Key/)
+})
+
+test("creates a new API key and imports its one-time plaintext", async () => {
+  let createArgs
+  cliHandlers.set("console call", (args) => {
+    const api = args[args.indexOf("--api") + 1]
+    if (api === API.keys) {
+      return gateway({
+        items: [keyRow({ id: "900003", key: MASKED_KEY_2, description: "Magpie" })],
+        total: 1,
+      })
+    }
+    if (api === API.workspaces) {
+      return gateway({
+        list: [{ workspaceId: WORKSPACE_ID, agentName: "默认业务空间", defaultAgent: true, tenantId: "12345" }],
+        total: 1,
+      })
+    }
+    if (api === API.create) {
+      createArgs = args
+      return gateway({ apikeyId: "900003", key: FULL_KEY_2, workspace_id: WORKSPACE_ID })
+    }
+    return gateway({})
+  })
+  const { auth } = await hooks()
+  const prompt = await auth.methods[0].ask({ keyId: _internal.createKeyId })
+  assert.equal(prompt, null)
+  const result = await auth.methods[0].authorize({ keyId: _internal.createKeyId })
+  assert.equal(result.type, "success")
+  assert.equal(result.key, FULL_KEY_2)
+  assert.equal(result.metadata.keyId, "900003")
+  assert.ok(createArgs.includes("--console-switch-agent"))
+  assert.equal(createArgs[createArgs.indexOf("--console-switch-agent") + 1], "12345")
+  const data = JSON.parse(createArgs[createArgs.indexOf("--data") + 1])
+  assert.deepEqual(data.reqDTO, {
+    description: "Magpie",
+    authSetModel: { authSetMode: "All" },
+  })
+})
+
+test("rejects a create response without one-time plaintext", async () => {
+  cliHandlers.set("console call", (args) => {
+    const api = args[args.indexOf("--api") + 1]
+    if (api === API.workspaces) {
+      return gateway({
+        list: [{ workspaceId: WORKSPACE_ID, agentName: "默认业务空间", defaultAgent: true, tenantId: "12345" }],
+        total: 1,
+      })
+    }
+    if (api === API.create) {
+      return gateway({ apikeyId: "900005", key: MASKED_KEY_2, workspace_id: WORKSPACE_ID })
+    }
+    return gateway({})
+  })
+  const { auth } = await hooks()
+  const result = await auth.methods[0].authorize({ keyId: _internal.createKeyId })
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /完整明文/)
+})
+
+test("scopes a newly created API key to the selected workspace", async () => {
+  let createArgs
+  cliHandlers.set("console call", (args) => {
+    const api = args[args.indexOf("--api") + 1]
+    if (api === API.keys) {
+      return gateway({
+        items: [keyRow({ id: "900004", key: MASKED_KEY_2, workspace_id: "ws-two", description: "Magpie" })],
+        total: 1,
+      })
+    }
+    if (api === API.workspaces) {
+      return gateway({
+        list: [
+          { workspaceId: WORKSPACE_ID, agentName: "默认业务空间", defaultAgent: true, tenantId: "12345" },
+          { workspaceId: "ws-two", agentName: "第二业务空间", defaultAgent: false, tenantId: "67890" },
+        ],
+        total: 2,
+      })
+    }
+    if (api === API.create) {
+      createArgs = args
+      return gateway({ apikeyId: "900004", key: FULL_KEY_2, workspace_id: "ws-two" })
+    }
+    return gateway({})
+  })
+  const { auth } = await hooks()
+  const workspacePrompt = await auth.methods[0].ask({ keyId: _internal.createKeyId })
+  assert.equal(workspacePrompt.type, "select")
+  assert.equal(workspacePrompt.key, "createWorkspaceId")
+  assert.deepEqual(workspacePrompt.options.map((item) => item.value), [WORKSPACE_ID, "ws-two"])
+  assert.equal(
+    await auth.methods[0].ask({ keyId: _internal.createKeyId, createWorkspaceId: "ws-two" }),
+    null,
+  )
+  const result = await auth.methods[0].authorize({
+    keyId: _internal.createKeyId,
+    createWorkspaceId: "ws-two",
+  })
+  assert.equal(result.type, "success")
+  assert.equal(result.metadata.workspaceId, "ws-two")
+  assert.equal(result.metadata.baseURL, "https://ws-two.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+  assert.equal(createArgs[createArgs.indexOf("--console-switch-agent") + 1], "67890")
+})
+
+test("matches API key masks without confusing similarly prefixed keys", () => {
+  assert.equal(_internal.maskedKeyMatches(FULL_KEY_2, MASKED_KEY_2), true)
+  assert.equal(_internal.maskedKeyMatches(FULL_KEY_2, ["sk", "test", "...", "0002"].join("-")), true)
+  assert.equal(_internal.maskedKeyMatches(FULL_KEY_2, ["sk", "test", "****", "9999"].join("-")), false)
 })
 
 test("authorizes with the CLI workspace endpoint and verifies the key", async () => {
