@@ -117,7 +117,7 @@ async function hooks(options = {}) {
       cliCommand: "bl",
       spawn: fakeSpawn(prompts),
       listen: async () => true,
-      openBrowser: async () => true,
+      inContainer: false,
       ...options,
     },
   )
@@ -242,70 +242,10 @@ beforeEach(() => {
   }
 })
 
-test("opens the OAuth page in the browser and waits on its own callback port", async () => {
-  loggedIn = false
-  const opened = []
-  const listened = []
-  const { auth, prompts } = await hooks({
-    openBrowser: async (url) => {
-      opened.push(url)
-      return true
-    },
-    listen: async () => {
-      listened.push(true)
-      return true
-    },
-  })
-  const method = auth.methods[0]
-
-  const first = await method.ask({})
-  assert.equal(first.type, "select")
-  assert.equal(first.key, "oauthReady")
-  assert.deepEqual(first.options.map((option) => option.value), ["done", "reopen", "paste"])
-  assert.match(first.message, /oauth2\/v1\/auth|signin\.aliyun/)
-  assert.match(first.message, /浏览器/)
-  assert.equal(listened.length, 1)
-  assert.equal(opened.length, 1)
-  assert.match(opened[0], /^https:\/\//)
-  assert.ok(prompts.some((args) => args.slice(0, 2).join(" ") === "auth login"))
-  assert.ok(prompts.at(-1).includes("--no-browser"))
-})
-
-test("reopens the browser without starting a second login", async () => {
-  loggedIn = false
-  const opened = []
-  const { auth, prompts } = await hooks({
-    openBrowser: async (url) => {
-      opened.push(url)
-      return true
-    },
-  })
-  const first = await auth.methods[0].ask({})
-  assert.equal(first.key, "oauthReady")
-  const spawned = prompts.length
-
-  const again = await auth.methods[0].ask({ oauthReady: "reopen" })
-  assert.equal(again.key, "oauthReady")
-  assert.deepEqual(again.options.map((option) => option.value), ["done", "reopen", "paste"])
-  assert.match(again.message, /重新尝试/)
-  assert.equal(opened.length, 2)
-  assert.equal(prompts.length, spawned)
-})
-
-test("passes Windows OAuth URLs as data, not shell code", () => {
-  const url = "https://signin.aliyun.com/oauth2/v1/auth?scope=%2Finternal%2Fbailian&state=a-b_c&redirect_uri=http%3A%2F%2F127.0.0.1"
-  const [primary, fallback] = _internal.browserCommands(url, "win32")
-  assert.equal(primary.file, "powershell.exe")
-  assert.equal(primary.env.MAGPIE_BAILIAN_LOGIN_URL, url)
-  assert.ok(!primary.args.join(" ").includes(url))
-  assert.deepEqual(fallback.args, ["url.dll,FileProtocolHandler", url])
-})
-
 test("container OAuth hands Magpie the URL and creates a key in one pass", async () => {
   loggedIn = false
   const { auth } = await hooks({
     listen: () => assert.fail("should not bind a container port"),
-    openBrowser: () => assert.fail("should not launch a container browser"),
     inContainer: true,
   })
   const method = auth.methods.find((entry) => entry.type === "oauth")
@@ -390,7 +330,6 @@ test("client OAuth starts a fresh session, creates a key, and never imports an e
   assert.equal(result.metadata.keyId, "900003")
   assert.equal(fetched, true)
   assert.equal(homes.length, 1)
-  assert.equal(await auth.methods[1].ask({}), null)
 })
 
 test("client OAuth creates a key without an extra prompt or retry", async () => {
@@ -406,6 +345,50 @@ test("client OAuth creates a key without an extra prompt or retry", async () => 
   assert.equal(completed.key, FULL_KEY_2)
   assert.equal(completed.metadata.keyId, "900003")
   assert.equal(prompts.length, spawned)
+})
+
+test("exposes one login method and ignores manually supplied keys", async () => {
+  const { auth } = await hooks()
+  assert.equal(auth.methods.length, 1)
+  const method = auth.methods[0]
+  assert.equal(method.type, "oauth")
+  assert.equal(await method.ask({ keyId: "900001", fullKey: FULL_KEY }), null)
+
+  const flow = await method.authorize({ keyId: "900001", fullKey: FULL_KEY })
+  const result = await flow.callback()
+  assert.equal(result.type, "success")
+  assert.equal(result.key, FULL_KEY_2)
+  assert.equal(result.metadata.keyId, "900003")
+})
+
+test("creates a key in the default workspace without prompting", async () => {
+  let createArgs
+  cliHandlers.set("console call", (args) => {
+    const api = args[args.indexOf("--api") + 1]
+    if (api === API.workspaces) {
+      return gateway({
+        list: [
+          { workspaceId: WORKSPACE_ID, agentName: "默认业务空间", defaultAgent: true, tenantId: "12345" },
+          { workspaceId: "ws-two", agentName: "第二业务空间", defaultAgent: false, tenantId: "67890" },
+        ],
+        total: 2,
+      })
+    }
+    if (api === API.create) {
+      createArgs = args
+      return gateway({ apikeyId: "900004", key: FULL_KEY_2, workspace_id: WORKSPACE_ID })
+    }
+    return gateway({})
+  })
+  const { auth } = await hooks()
+  const method = auth.methods[0]
+  assert.equal(await method.ask({ createWorkspaceId: "ws-two" }), null)
+
+  const result = await method.authorize({ createWorkspaceId: "ws-two" }).then((flow) => flow.callback())
+  assert.equal(result.type, "success")
+  assert.equal(result.metadata.workspaceId, WORKSPACE_ID)
+  assert.equal(result.metadata.baseURL, `https://${ENDPOINT}/compatible-mode/v1`)
+  assert.equal(createArgs[createArgs.indexOf("--console-switch-agent") + 1], "12345")
 })
 
 test("client OAuth retry finishes key creation without another authorization", async () => {
@@ -439,117 +422,16 @@ test("client OAuth retry finishes key creation without another authorization", a
   assert.equal(prompts.length, spawned)
 })
 
-test("the API-key method can reauthorize another account and return to its key list", async () => {
-  loggedIn = false
-  const homes = []
-  const { auth, prompts } = await hooks({
-    spawn(file, args, options) {
-      homes.push(options?.env?.BAILIAN_CONFIG_DIR || "")
-      return fakeSpawn([])(file, args)
-    },
-  })
-  const method = auth.methods[0]
-  const first = await method.ask({ keyId: _internal.reauthId })
-  assert.equal(first.key, "oauthReady")
-  assert.equal(homes.length, 1)
-  assert.match(homes[0], /bailian-accounts/)
-  const spawned = prompts.length
-  loggedIn = true
-  const selection = await method.ask({ keyId: _internal.reauthId, oauthReady: "done" })
-  assert.equal(selection.key, "keyId")
-  assert.ok(selection.options.some((option) => option.value === "900001"))
-  assert.equal(prompts.length, spawned)
-})
-
-test("still opens the browser when the callback port is taken", async () => {
-  loggedIn = false
-  const opened = []
-  const { auth } = await hooks({ listen: async () => false, openBrowser: async (url) => { opened.push(url); return true } })
-  const prompt = await auth.methods[0].ask({})
-  assert.equal(opened.length, 1)
-  assert.equal(prompt.type, "password")
-  assert.equal(prompt.key, "oauthCallback")
-  assert.match(prompt.message, /12345/)
-})
-
-test("keeps a manual callback fallback when the browser cannot be opened", async () => {
-  loggedIn = false
-  const { auth } = await hooks({ openBrowser: async () => false })
-  const prompt = await auth.methods[0].ask({})
-  assert.equal(prompt.type, "password")
-  assert.equal(prompt.key, "oauthCallback")
-  assert.match(prompt.message, /oauth2\/v1\/auth|signin\.aliyun/)
-  assert.match(prompt.message, /手动/)
-})
-
-test("continues to key selection once the browser sign-in finished", async () => {
-  loggedIn = false
-  const { auth, prompts } = await hooks()
-  const first = await auth.methods[0].ask({})
-  assert.equal(first.key, "oauthReady")
-  const spawned = prompts.length
-  loggedIn = true
-  const next = await auth.methods[0].ask({ oauthReady: "done" })
-  assert.equal(next.type, "select")
-  assert.equal(next.key, "keyId")
-  assert.equal(prompts.length, spawned)
-})
-
-test("reuses a saved session when CLI status is pretty-printed with a warning", async () => {
-  const { auth, prompts } = await hooks({
-    runCli: async (_file, args) => {
-      calls.push(args)
-      if (args.includes("--version")) return { code: 0, stdout: "2.22.0", stderr: "" }
-      const name = args.slice(0, 2).join(" ")
-      if (name === "auth status") {
-        return {
-          code: 0,
-          stdout: `${JSON.stringify({
-            authenticated: true,
-            console: { console_enabled: true },
-            openapi: { openapi_enabled: true },
-            aliyun_oauth: { console_enabled: true },
-          }, null, 2)}\n${JSON.stringify({ warning: "update available" })}\n`,
-          stderr: "",
-        }
-      }
-      const handler = cliHandlers.get(name)
-      if (!handler) return { code: 1, stdout: "", stderr: `unexpected: ${args.join(" ")}` }
-      return { code: 0, stdout: JSON.stringify(await handler(args)), stderr: "" }
-    },
-  })
-  const prompt = await auth.methods[0].ask({})
-  assert.equal(prompt.type, "select")
-  assert.equal(prompt.key, "keyId")
-  assert.equal(prompts.length, 0)
-})
-
-test("lists keys through the CLI console call and selects one", async () => {
-  const { auth } = await hooks()
-  const prompt = await auth.methods[0].ask({})
-  assert.equal(prompt.type, "select")
-  assert.equal(prompt.options[0].value, "900001")
-  assert.equal(prompt.options.length, 4)
-  assert.equal(prompt.options.at(-2).value, _internal.createKeyId)
-  assert.equal(prompt.options.at(-1).value, _internal.reauthId)
-  assert.ok(calls.some((args) => args.includes("--api") && args.includes(API.keys)))
-  assert.ok(calls.some((args) => args.includes(JSON.stringify({ reqDTO: { pageNo: 2, pageSize: 100 } }))))
-})
-
-test("offers to create the first API key when none exist", async () => {
-  cliHandlers.set("console call", (args) => {
-    const api = args[args.indexOf("--api") + 1]
-    if (api === API.keys) return gateway({ items: [], total: 0 })
-    if (api === API.workspaces) return gateway({ list: [], total: 0 })
-    return gateway({})
-  })
-  const { auth } = await hooks()
-  const prompt = await auth.methods[0].ask({})
-  assert.equal(prompt.type, "select")
-  assert.equal(prompt.options.length, 2)
-  assert.equal(prompt.options[0].value, _internal.createKeyId)
-  assert.equal(prompt.options[1].value, _internal.reauthId)
-  assert.match(prompt.message, /创建一个新 Key/)
+test("parses pretty-printed CLI status with a trailing warning", () => {
+  const parsed = _internal.parseCliJson(
+    `${JSON.stringify({
+      authenticated: true,
+      console: { console_enabled: true },
+      openapi: { openapi_enabled: true },
+      aliyun_oauth: { console_enabled: true },
+    }, null, 2)}\n${JSON.stringify({ warning: "update available" })}\n`,
+  )
+  assert.equal(_internal.hasConsoleAuth(parsed), true)
 })
 
 test("creates a new API key and imports its one-time plaintext", async () => {
@@ -575,9 +457,8 @@ test("creates a new API key and imports its one-time plaintext", async () => {
     return gateway({})
   })
   const { auth } = await hooks()
-  const prompt = await auth.methods[0].ask({ keyId: _internal.createKeyId })
-  assert.equal(prompt, null)
-  const result = await auth.methods[0].authorize({ keyId: _internal.createKeyId })
+  const flow = await auth.methods[0].authorize()
+  const result = await flow.callback()
   assert.equal(result.type, "success")
   assert.equal(result.key, FULL_KEY_2)
   assert.equal(result.metadata.keyId, "900003")
@@ -605,53 +486,68 @@ test("rejects a create response without one-time plaintext", async () => {
     return gateway({})
   })
   const { auth } = await hooks()
-  const result = await auth.methods[0].authorize({ keyId: _internal.createKeyId })
+  const flow = await auth.methods[0].authorize()
+  const result = await flow.callback()
   assert.equal(result.type, "failed")
   assert.match(result.error, /完整明文/)
 })
 
-test("scopes a newly created API key to the selected workspace", async () => {
-  let createArgs
+test("key verification does not expose transport diagnostics", async () => {
+  const { auth } = await hooks({
+    fetch: async () => {
+      throw new Error(`private detail: ${FULL_KEY_2}`)
+    },
+  })
+  const flow = await auth.methods[0].authorize()
+  const result = await flow.callback()
+  assert.equal(result.type, "failed")
+  assert.match(result.error, /检查网络和代理/)
+  assert.ok(!result.error.includes(FULL_KEY_2))
+})
+
+test("falls back to the default endpoint when workspace metadata is unavailable", async () => {
+  cliHandlers.set("workspace list", () => [])
   cliHandlers.set("console call", (args) => {
     const api = args[args.indexOf("--api") + 1]
-    if (api === API.keys) {
-      return gateway({
-        items: [keyRow({ id: "900004", key: MASKED_KEY_2, workspace_id: "ws-two", description: "Magpie" })],
-        total: 1,
-      })
-    }
-    if (api === API.workspaces) {
-      return gateway({
-        list: [
-          { workspaceId: WORKSPACE_ID, agentName: "默认业务空间", defaultAgent: true, tenantId: "12345" },
-          { workspaceId: "ws-two", agentName: "第二业务空间", defaultAgent: false, tenantId: "67890" },
-        ],
-        total: 2,
-      })
-    }
+    if (api === API.workspaces) return gateway({ list: [], total: 0 })
+    if (api === API.keys) return gateway({ items: [], total: 0 })
     if (api === API.create) {
-      createArgs = args
-      return gateway({ apikeyId: "900004", key: FULL_KEY_2, workspace_id: "ws-two" })
+      return gateway({ apikeyId: "900006", key: FULL_KEY_2 })
     }
     return gateway({})
   })
   const { auth } = await hooks()
-  const workspacePrompt = await auth.methods[0].ask({ keyId: _internal.createKeyId })
-  assert.equal(workspacePrompt.type, "select")
-  assert.equal(workspacePrompt.key, "createWorkspaceId")
-  assert.deepEqual(workspacePrompt.options.map((item) => item.value), [WORKSPACE_ID, "ws-two"])
-  assert.equal(
-    await auth.methods[0].ask({ keyId: _internal.createKeyId, createWorkspaceId: "ws-two" }),
-    null,
-  )
-  const result = await auth.methods[0].authorize({
-    keyId: _internal.createKeyId,
-    createWorkspaceId: "ws-two",
-  })
+  const flow = await auth.methods[0].authorize()
+  const result = await flow.callback()
   assert.equal(result.type, "success")
-  assert.equal(result.metadata.workspaceId, "ws-two")
-  assert.equal(result.metadata.baseURL, "https://ws-two.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
-  assert.equal(createArgs[createArgs.indexOf("--console-switch-agent") + 1], "67890")
+  assert.equal(result.metadata.baseURL, "https://dashscope.aliyuncs.com/compatible-mode/v1")
+})
+
+test("tries the next key detail payload when the previous shape is rejected", async () => {
+  let detailCalls = 0
+  cliHandlers.set("workspace list", () => [])
+  cliHandlers.set("console call", (args) => {
+    const api = args[args.indexOf("--api") + 1]
+    if (api === API.workspaces) return gateway({ list: [], total: 0 })
+    if (api === API.keys) return gateway({ items: [], total: 0 })
+    if (api === API.create) {
+      return gateway({ apikeyId: "900007", key: FULL_KEY_2 })
+    }
+    if (api === API.key) {
+      detailCalls++
+      if (detailCalls === 1) return gateway({})
+      return gateway({
+        items: [keyRow({ id: "900007", apiKeyValue: FULL_KEY_2, workspace_id: "", endpoint: ENDPOINT })],
+      })
+    }
+    return gateway({})
+  })
+  const { auth } = await hooks()
+  const flow = await auth.methods[0].authorize()
+  const result = await flow.callback()
+  assert.equal(result.type, "success")
+  assert.equal(result.metadata.baseURL, `https://${ENDPOINT}/compatible-mode/v1`)
+  assert.equal(detailCalls, 2)
 })
 
 test("matches API key masks without confusing similarly prefixed keys", () => {
@@ -660,111 +556,22 @@ test("matches API key masks without confusing similarly prefixed keys", () => {
   assert.equal(_internal.maskedKeyMatches(FULL_KEY_2, ["sk", "test", "****", "9999"].join("-")), false)
 })
 
-test("authorizes with the CLI workspace endpoint and verifies the key", async () => {
-  const { auth } = await hooks()
-  const result = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
-  assert.equal(result.type, "success")
-  assert.equal(result.key, FULL_KEY)
-  assert.equal(result.metadata.baseURL, `https://${ENDPOINT}/compatible-mode/v1`)
-  assert.equal(result.metadata.anthropicURL, `https://${ENDPOINT}/apps/anthropic`)
-  assert.equal(result.metadata.loginMethod, "oauth")
-  assert.equal(result.metadata.keyId, "900001")
-})
-
-test("keeps several keys from one account as separate logins", async () => {
-  const { auth } = await hooks()
-  const first = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
-  const second = await auth.methods[0].authorize({ keyId: "900002", fullKey: FULL_KEY_2 })
-  assert.equal(first.type, "success")
-  assert.equal(second.type, "success")
-  assert.equal(first.metadata.uid, "bailian:900001")
-  assert.equal(second.metadata.uid, "bailian:900002")
-  assert.equal(first.metadata.cliHome, second.metadata.cliHome)
-  assert.equal(auth.same(first, second), false)
-})
-
-test("key verification does not expose transport diagnostics in the login prompt", async () => {
-  const { auth } = await hooks({ fetch: async () => { throw new Error(`private detail: ${FULL_KEY}`) } })
-  const result = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
-  assert.equal(result.type, "failed")
-  assert.match(result.error, /检查网络和代理/)
-  assert.ok(!result.error.includes(FULL_KEY))
-})
-
-test("uses a full key from the key list without asking for another one", async () => {
-  cliHandlers.set("console call", (args) => {
-    const api = args[args.indexOf("--api") + 1]
-    if (api === API.keys) return gateway({ apiKeys: [keyRow({ apiKeyValue: FULL_KEY })] })
-    return gateway({ apiKeys: [keyRow({ apiKeyValue: FULL_KEY })] })
-  })
-  const { auth } = await hooks()
-  const prompt = await auth.methods[0].ask({})
-  assert.equal(prompt.type, "select")
-  assert.equal(prompt.key, "keyId")
-})
-
-test("falls back to the default endpoint when no workspace has one", async () => {
-  cliHandlers.set("workspace list", () => [workspaceRow({ workspaceId: "", endpoint: "" })])
-  cliHandlers.set("console call", (args) => {
-    const api = args[args.indexOf("--api") + 1]
-    if (api === API.key) {
-      return gateway({
-        apiKeys: [keyRow({ apiKeyValue: FULL_KEY, workspace_id: "", endpoint: "" })],
-      })
-    }
-    return gateway({ apiKeys: [keyRow({ apiKeyValue: FULL_KEY, workspace_id: "", endpoint: "" })] })
-  })
-  const { auth } = await hooks()
-  const result = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
-  assert.equal(result.type, "success")
-  assert.equal(result.metadata.baseURL, "https://dashscope.aliyuncs.com/compatible-mode/v1")
-})
-
-test("tries the next key detail payload when the previous shape is rejected", async () => {
-  cliHandlers.set("workspace list", () => [workspaceRow({ workspaceId: "", endpoint: "" })])
-  let detailCalls = 0
-  cliHandlers.set("console call", (args) => {
-    const api = args[args.indexOf("--api") + 1]
-    if (api === API.keys) return gateway({ items: [keyRow({ workspace_id: "", endpoint: "" })] })
-    if (api === API.key) {
-      detailCalls++
-      if (detailCalls === 1) return gateway({})
-      return gateway({
-        items: [keyRow({ apiKeyValue: FULL_KEY, workspace_id: "", endpoint: "" })],
-      })
-    }
-    return gateway({})
-  })
-  const { auth } = await hooks()
-  const result = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
-  assert.equal(result.type, "success")
-  assert.equal(detailCalls, 2)
-})
-
-test("does not treat an API-key-only session as a console login", async () => {
-  cliHandlers.set("auth status", () => ({
-    authenticated: true,
-    methods: { apiKey: true, console: false, openapi: true },
-    config: "default",
-  }))
-  const { auth } = await hooks()
-  const prompt = await auth.methods[0].ask({})
-  assert.equal(prompt.type, "select")
-  assert.equal(prompt.key, "oauthReady")
-})
-
 test("lists every model with balance and drops exhausted or expired rows", async () => {
-  const { provider, auth } = await hooks()
-  const result = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
-  const models = await provider.models({}, { auth: { ...result, type: "api", key: FULL_KEY } })
+  const { provider } = await hooks()
+  const models = await provider.models({}, {
+    auth: { type: "api", key: FULL_KEY, metadata: { baseURL: `https://${ENDPOINT}/compatible-mode/v1` } },
+  })
   assert.deepEqual(Object.keys(models), ["qwen4-max"])
   assert.equal(models["qwen4-max"].limit.context, 131072)
 })
 
 test("keeps the quota card in step with the model list", async () => {
   const { auth } = await hooks()
-  const result = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
-  const card = await auth.usage(async () => ({ ...result, type: "api", key: FULL_KEY }))
+  const card = await auth.usage(async () => ({
+    type: "api",
+    key: FULL_KEY,
+    metadata: { baseURL: `https://${ENDPOINT}/compatible-mode/v1` },
+  }))
   assert.equal(card.windows[0].display, "有额度 1 个 · 用尽/过期 2 个 · 仅限中国内地")
 })
 
@@ -900,12 +707,27 @@ test("keeps vision chat models but drops image generation models", async () => {
 })
 
 test("reads every page of the models catalog", async () => {
-  const { provider, auth } = await hooks()
-  const result = await auth.methods[0].authorize({ keyId: "900001", fullKey: FULL_KEY })
-  const models = await provider.models({}, { auth: { ...result, type: "api", key: FULL_KEY } })
-  assert.ok(models["qwen4-max"])
-  const catalogCalls = calls.filter((args) => args[0] === "console" && args.includes("--api"))
-  assert.ok(catalogCalls.length >= 1)
+  cliHandlers.set("usage free", () => [
+    quotaRow(),
+    quotaRow({ model: "glm-5.4" }),
+  ])
+  const requested = []
+  const { provider } = await hooks({
+    fetch: async (input, init) => {
+      const request = input instanceof Request ? input : new Request(String(input), init)
+      requested.push(request.url)
+      return globalThis.fetch(input, init)
+    },
+  })
+  const models = await provider.models({}, {
+    auth: {
+      type: "api",
+      key: FULL_KEY,
+      metadata: { baseURL: `https://${ENDPOINT}/compatible-mode/v1` },
+    },
+  })
+  assert.equal(models["glm-5.4"].limit.context, 262144)
+  assert.ok(requested.some((url) => url.includes("after=model-id-1")))
 })
 
 test("returns no models when unauthenticated instead of keeping the old list", async () => {
