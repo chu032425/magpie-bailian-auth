@@ -5,7 +5,7 @@
 - 登录方式：阿里云 OAuth，由官方 `bailian-cli`（`bl`）完成并保存凭据
 - 不需要 Cookie、AccessKey ID / Secret，也不需要手工填写 API Key
 - 额度、API Key 创建和工作空间全部通过 CLI 完成
-- 模型列表只保留仍有免费额度、且能通过对话接口调用的模型
+- 模型列表保留所有仍有免费额度的模型，包括对话、视觉、图像、视频、Embedding、Rerank、语音合成和语音识别
 
 ## 安装
 
@@ -103,16 +103,22 @@ https://<workspaceId>.cn-beijing.maas.aliyuncs.com
 - `quotaStatus` 为 `VALID`
 - 剩余额度大于 0
 - 未过期（`expires` / `quotaValidityPeriod`）
-- 属于对话模型
 
-以下模型会被过滤：
+以下模型仍会被过滤，因为它们无法使用免费额度：
 
 - 已用尽、已过期、已停用或状态不是 `VALID` 的模型
 - 无法确认剩余额度的模型
-- 图像生成、视频生成、语音、Embedding、Rerank 和 OCR 等非对话模型（`qwen3-vl` 这类视觉理解模型仍会保留）
-- `*-realtime`：实时语音/多模态会话走 WebSocket
-- `qwen-mt-uni`：翻译模型需要专用参数
-- `decision-model`：不能通过 `/chat/completions` 调用
+
+插件会根据百炼返回的 `type` 和模型 ID 判断模型类型，并写成 Magpie 能识别的 `capabilities`：
+
+- 对话、视觉理解和 OCR 模型：文本输出；视觉模型额外声明图片输入，`qwen3-vl` 等模型不会被当成图像生成模型
+- 图像生成模型：`output.image: true`、`output.text: false`
+- 视频生成模型：`output.video: true`、`output.text: false`
+- TTS：文本输入、`output.audio: true`、`output.text: false`
+- ASR：音频输入，不声明文本输出，Magpie 会按模型 ID 将其归入语音识别
+- Embedding 和 Rerank：声明输入/输出模态但不声明文本输出，Magpie 会按模型 ID 将其归入向量检索或重排序
+
+模型类型不会因为不是对话模型而被丢弃；未知类型会按普通对话模型保留，确保额度查询返回的模型都能在 Magpie 中发现。
 
 额度卡片和模型列表使用同一套过滤与去重逻辑，所以“有额度”数量和模型数量一致。同一个模型出现多行额度时只计一次，并优先采用仍有余额的那一行。
 

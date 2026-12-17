@@ -819,28 +819,79 @@ function isAvailableRow(row, now) {
   return true
 }
 
-function isChatModel(row) {
+function modelKind(row) {
   const type = text(row.modelType).toLowerCase()
-  const id = text(row.modelCode)
-  if (/^(audio|embedding|rerank|image|video)$/.test(type)) return false
+  const id = text(row.modelCode).toLowerCase()
+  const matches = (value, patterns) => patterns.some((pattern) => pattern.test(value))
+
+  if (matches(type, [/rerank/, /重排/]) || matches(id, [/rerank/, /reranker/])) return "rerank"
   if (
-    /audio|embedding|rerank|ocr|image|video|speech|tts|asr|wanx|wan2|flux|kolors|stable-diffusion|t2i|t2v|i2v|sora|cogvideo|emoji/i.test(
-      id,
-    )
+    matches(type, [/embedding/, /vector/, /向量/]) ||
+    matches(id, [/embedding/, /embedder/, /text[-_]?embed/, /(?:^|[-_])bge(?:[-_]|$)/, /(?:^|[-_])m3e(?:[-_]|$)/])
   ) {
-    return false
+    return "embedding"
   }
-  if (/-realtime$/i.test(id)) return false
-  if (/^(qwen-mt-uni|decision-model)$/i.test(id)) return false
-  return true
+  if (
+    matches(type, [/transcri/, /asr/, /speech[-_]?to[-_]?text/, /语音识别/]) ||
+    matches(id, [/transcri/, /asr/, /whisper/, /paraformer/, /sensevoice/, /speech[-_]?to[-_]?text/])
+  ) {
+    return "asr"
+  }
+  if (
+    matches(type, [/tts/, /text[-_]?to[-_]?speech/, /speech[-_]?synth/, /语音合成/]) ||
+    matches(id, [/tts/, /cosyvoice/, /sambert/, /text[-_]?to[-_]?speech/, /speech[-_]?synth/])
+  ) {
+    return "tts"
+  }
+
+  if (matches(type, [/video/, /视频/])) return "video"
+  if (matches(type, [/image/, /图像/, /文生图/])) return "image"
+  if (
+    matches(id, [
+      /(?:^|[-_])t2v(?:[-_]|$)/,
+      /(?:^|[-_])i2v(?:[-_]|$)/,
+      /(?:^|[-_])kf2v(?:[-_]|$)/,
+      /(?:^|[-_])s2v(?:[-_]|$)/,
+      /(?:^|[-_])vace(?:[-_]|$)/,
+      /text[-_]?to[-_]?video/,
+      /image[-_]?to[-_]?video/,
+      /cogvideo/,
+      /seedance/,
+      /(?:^|[-_])(?:sora|veo|kling|vidu)(?:[-_]|$)/,
+    ])
+  ) {
+    return "video"
+  }
+  if (
+    matches(id, [
+      /qwen[-_]?image/,
+      /gpt[-_]?image/,
+      /(?:^|[-_])image[-_]?\d/,
+      /(?:^|[-_])t2i(?:[-_]|$)/,
+      /(?:^|[-_])i2i(?:[-_]|$)/,
+      /text[-_]?to[-_]?image/,
+      /image[-_]?gen/,
+      /(?:^|[-_])flux(?:[-_]|$)/,
+      /(?:^|[-_])kolors(?:[-_]|$)/,
+      /stable[-_]?diffusion/,
+      /(?:^|[-_])sdxl(?:[-_]|$)/,
+      /(?:^|[-_])dall[-_]?e(?:[-_]|$)/,
+      /(?:^|[-_])imagen(?:[-_]|$)/,
+      /seedream/,
+      /wanx/,
+    ])
+  ) {
+    return "image"
+  }
+  return "chat"
 }
 
-function chatRows(rows, now = Date.now()) {
+function modelRows(rows, now = Date.now()) {
   const unique = new Map()
   for (const row of Array.isArray(rows) ? rows : []) {
     if (!row || typeof row !== "object") continue
     const id = text(row.modelCode)
-    if (!id || !isChatModel(row)) continue
+    if (!id) continue
     const current = unique.get(id)
     if (!current) {
       unique.set(id, row)
@@ -931,11 +982,52 @@ const MODEL_INFO = {
 
 function makeModel(id, row, baseURL, catalog) {
   const known = MODEL_INFO[id] ?? {}
-  const image =
+  const kind = modelKind(row)
+  const modelLabel = `${id} ${row.modelType ?? ""}`
+  const omni = /(?:^|[-_.])omni(?:[-_.]|$)/i.test(modelLabel)
+  const multimodal =
     known.image === true ||
-    /(vl|vision|glm|qwen4|qwen3\.7-plus|kimi)/i.test(id) ||
-    /多模态/i.test(row.modelType)
-  const reasoning = !/mt-uni|decision-model/i.test(id)
+    /(?:^|[-_.])(?:vl|vision|omni|multimodal|ocr)(?:[-_.]|$)|多模态/i.test(modelLabel)
+  const audioChat = omni || /(?:^|[-_.])(?:audio|realtime)(?:[-_.]|$)|语音/i.test(modelLabel)
+  const editImage = /(?:edit|inpaint|outpaint|i2i|image[-_]?to[-_]?image|reference|refine|relight|background)/i.test(id)
+  const imageVideo = /(?:i2v|kf2v|image[-_]?to[-_]?video|vace|reference)/i.test(id)
+  const input = { text: kind !== "asr", image: false, audio: false, video: false, pdf: false }
+  const output = { text: false, image: false, audio: false, video: false, pdf: false }
+  let temperature = false
+  let reasoning = false
+  let toolcall = false
+
+  if (kind === "chat") {
+    temperature = true
+    reasoning = !/mt-uni|decision-model/i.test(id)
+    toolcall = true
+    input.text = true
+    input.image = multimodal
+    input.audio = audioChat
+    input.video = omni
+    output.text = true
+    output.audio = audioChat
+  } else if (kind === "image") {
+    input.text = true
+    input.image = editImage
+    output.image = true
+  } else if (kind === "video") {
+    input.text = true
+    input.image = imageVideo
+    input.audio = /s2v|speech[-_]?to[-_]?video|audio[-_]?to[-_]?video/i.test(id)
+    output.video = true
+  } else if (kind === "embedding") {
+    input.text = true
+    input.image = multimodal
+  } else if (kind === "tts") {
+    input.text = true
+    output.audio = true
+  } else if (kind === "asr") {
+    input.text = false
+    input.audio = true
+  }
+
+  const attachment = input.image
   return {
     id,
     name: text(catalog?.name) || prettyModelName(id),
@@ -945,12 +1037,12 @@ function makeModel(id, row, baseURL, catalog) {
       output: known.output ?? 32_000,
     },
     capabilities: {
-      temperature: true,
+      temperature,
       reasoning,
-      attachment: image,
-      toolcall: true,
-      input: { text: true, image, audio: false, video: false, pdf: false },
-      output: { text: true, image: false, audio: false, video: false, pdf: false },
+      attachment,
+      toolcall,
+      input,
+      output,
       interleaved: false,
     },
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
@@ -1741,7 +1833,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
 
   function usageCard(data, auth) {
     const rows = Array.isArray(data.rows) ? data.rows : []
-    const candidates = chatRows(rows, now())
+    const candidates = modelRows(rows, now())
     const available = candidates.filter((row) => isAvailableRow(row, now()))
     const exhaustedModels = candidates.length - available.length
     const availableCount = available.length
@@ -2274,7 +2366,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
             })
           }
           const models = {}
-          for (const row of chatRows(data.rows, now())) {
+          for (const row of modelRows(data.rows, now())) {
             if (!isAvailableRow(row, now())) continue
             models[row.modelCode] = makeModel(row.modelCode, row, baseURL, catalog?.get(row.modelCode))
           }

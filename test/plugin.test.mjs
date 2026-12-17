@@ -575,12 +575,12 @@ test("keeps the quota card in step with the model list", async () => {
   assert.equal(card.windows[0].display, "有额度 1 个 · 用尽/过期 2 个 · 仅限中国内地")
 })
 
-test("counts only chat models and ignores duplicate quota rows", async () => {
+test("counts every available model type and ignores duplicate quota rows", async () => {
   cliHandlers.set("usage free", () => [
     quotaRow(),
     quotaRow(),
     quotaRow({ model: "qwen-image-2.1-pro", type: "Vision", remaining: 10, total: 10 }),
-    quotaRow({ model: "sambrt-zhide-v1", type: "Audio", remaining: 30_000, total: 30_000 }),
+    quotaRow({ model: "qwen-audio-3.1-tts-next-a", type: "Audio", remaining: 30_000, total: 30_000 }),
     quotaRow({ model: "glm-5.4", remaining: 0, remainingPercent: 0 }),
   ])
   const { provider, auth } = await hooks()
@@ -590,9 +590,9 @@ test("counts only chat models and ignores duplicate quota rows", async () => {
     metadata: { baseURL: `https://${ENDPOINT}/compatible-mode/v1` },
   }
   const card = await auth.usage(async () => account)
-  assert.equal(card.windows[0].display, "有额度 1 个 · 用尽/过期 1 个 · 仅限中国内地")
+  assert.equal(card.windows[0].display, "有额度 3 个 · 用尽/过期 1 个 · 仅限中国内地")
   const models = await provider.models({}, { auth: account })
-  assert.deepEqual(Object.keys(models), ["qwen4-max"])
+  assert.deepEqual(Object.keys(models), ["qwen4-max", "qwen-image-2.1-pro", "qwen-audio-3.1-tts-next-a"])
 })
 
 test("prefers the quota row that still has balance for a duplicate model", async () => {
@@ -689,11 +689,17 @@ test("parses millisecond quota expiry timestamps", async () => {
   assert.match(card.windows[1].display, /到期 2027\/01\/31/)
 })
 
-test("keeps vision chat models but drops image generation models", async () => {
+test("includes every model type with matching Magpie capabilities", async () => {
   cliHandlers.set("usage free", () => [
     quotaRow({ model: "qwen3-vl-plus", type: "Vision" }),
     quotaRow({ model: "qwen-image-2.1-pro", type: "Vision" }),
     quotaRow({ model: "wan2.1-t2v-plus", type: "Video" }),
+    quotaRow({ model: "Qwen3-Embedding-8B", type: "Embedding" }),
+    quotaRow({ model: "Qwen3-Reranker-8B", type: "Rerank" }),
+    quotaRow({ model: "qwen-audio-3.1-tts-next-a", type: "Audio" }),
+    quotaRow({ model: "paraformer-v2", type: "Audio" }),
+    quotaRow({ model: "qwen3.8-omni-flash", type: "Multimodal" }),
+    quotaRow({ model: "future-chat-model-2027", type: "Other" }),
   ])
   const { provider, auth } = await hooks()
   const models = await provider.models({}, {
@@ -703,7 +709,68 @@ test("keeps vision chat models but drops image generation models", async () => {
       metadata: { baseURL: `https://${ENDPOINT}/compatible-mode/v1` },
     },
   })
-  assert.deepEqual(Object.keys(models), ["qwen3-vl-plus"])
+  assert.deepEqual(Object.keys(models), [
+    "qwen3-vl-plus",
+    "qwen-image-2.1-pro",
+    "wan2.1-t2v-plus",
+    "Qwen3-Embedding-8B",
+    "Qwen3-Reranker-8B",
+    "qwen-audio-3.1-tts-next-a",
+    "paraformer-v2",
+    "qwen3.8-omni-flash",
+    "future-chat-model-2027",
+  ])
+
+  const vision = models["qwen3-vl-plus"].capabilities
+  assert.equal(vision.input.text, true)
+  assert.equal(vision.input.image, true)
+  assert.equal(vision.output.text, true)
+  assert.equal(vision.output.image, false)
+  assert.equal(vision.attachment, true)
+  assert.equal(vision.toolcall, true)
+
+  const image = models["qwen-image-2.1-pro"].capabilities
+  assert.equal(image.input.text, true)
+  assert.equal(image.output.text, false)
+  assert.equal(image.output.image, true)
+  assert.equal(image.temperature, false)
+  assert.equal(image.toolcall, false)
+
+  const video = models["wan2.1-t2v-plus"].capabilities
+  assert.equal(video.input.text, true)
+  assert.equal(video.output.text, false)
+  assert.equal(video.output.video, true)
+
+  for (const id of ["Qwen3-Embedding-8B", "Qwen3-Reranker-8B"]) {
+    const retrieval = models[id].capabilities
+    assert.equal(retrieval.input.text, true)
+    assert.equal(retrieval.output.text, false)
+    assert.equal(retrieval.output.image, false)
+    assert.equal(retrieval.output.audio, false)
+    assert.equal(retrieval.output.video, false)
+  }
+
+  const speech = models["qwen-audio-3.1-tts-next-a"].capabilities
+  assert.equal(speech.input.text, true)
+  assert.equal(speech.output.text, false)
+  assert.equal(speech.output.audio, true)
+
+  const transcription = models["paraformer-v2"].capabilities
+  assert.equal(transcription.input.text, false)
+  assert.equal(transcription.input.audio, true)
+  assert.equal(transcription.output.text, false)
+
+  const omni = models["qwen3.8-omni-flash"].capabilities
+  assert.equal(omni.input.text, true)
+  assert.equal(omni.input.image, true)
+  assert.equal(omni.input.audio, true)
+  assert.equal(omni.input.video, true)
+  assert.equal(omni.output.text, true)
+  assert.equal(omni.output.audio, true)
+
+  const unknown = models["future-chat-model-2027"].capabilities
+  assert.equal(unknown.input.text, true)
+  assert.equal(unknown.output.text, true)
 })
 
 test("reads every page of the models catalog", async () => {
