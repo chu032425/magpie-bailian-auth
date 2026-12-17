@@ -109,16 +109,19 @@ https://<workspaceId>.cn-beijing.maas.aliyuncs.com
 - 已用尽、已过期、已停用或状态不是 `VALID` 的模型
 - 无法确认剩余额度的模型
 
-插件会根据百炼返回的 `type` 和模型 ID 判断模型类型，并写成 Magpie 能识别的 `capabilities`：
+插件优先使用百炼官方模型目录（公开接口，与 `bl model list` 同源）返回的 `category`、`capabilities` 和 `inferenceMetadata` 判断模型类型。模型 ID 只用于把额度行和目录记录对应起来，插件不会根据模型 ID 或名称推断类型。目录未收录、请求失败或字段缺失时，才回退到额度接口的 `type`（兼容 `modelType`）。
 
-- 对话、视觉理解和 OCR 模型：文本输出；视觉模型额外声明图片输入，`qwen3-vl` 等模型不会被当成图像生成模型
-- 图像生成模型：`output.image: true`、`output.text: false`
-- 视频生成模型：`output.video: true`、`output.text: false`
-- TTS：文本输入、`output.audio: true`、`output.text: false`
-- ASR：音频输入，不声明文本输出，Magpie 会按模型 ID 将其归入语音识别
-- Embedding 和 Rerank：声明输入/输出模态但不声明文本输出，Magpie 会按模型 ID 将其归入向量检索或重排序
+官方目录的 `capabilities` 包括 `TG`、`Reasoning`、`VU`、`IG`、`VG`、`Multimodal-Omni`、`TTS`、`ASR`、`ME`、`TR`、`Realtime-Chatting` 等。插件据此写成 Magpie 能识别的输入/输出模态：
 
-模型类型不会因为不是对话模型而被丢弃；未知类型会按普通对话模型保留，确保额度查询返回的模型都能在 Magpie 中发现。
+- 文本、视觉理解和多模态对话：输入按官方 `request_modality`，输出文本；视觉理解会声明图片/视频输入
+- 图像生成：`output.image: true`、`output.text: false`
+- 视频生成：`output.video: true`、`output.text: false`
+- TTS：`output.audio: true`、`output.text: false`
+- ASR：音频输入，不声明文本输出，避免进入对话列表
+- Embedding 和 Rerank：输入按官方模态，不声明文本输出，Magpie 会用于向量检索或重排序
+- `Realtime-Chatting` 等实时语音对话：文本和音频输入，文本和音频输出
+
+额度卡片会显示官方类型（如“语音模型”“图像生成”“视频生成”“向量/重排”）。无法识别或官方目录不可用时，回退到 `usage free` 的 `type`；它的 `Vision` 粗分类同时包含视觉理解、图像生成和视频生成，因此回退时会同时声明文本、图像和视频输出，避免隐藏可生成模型。
 
 额度卡片和模型列表使用同一套过滤与去重逻辑，所以“有额度”数量和模型数量一致。同一个模型出现多行额度时只计一次，并优先采用仍有余额的那一行。
 

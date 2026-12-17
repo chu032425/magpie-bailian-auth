@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
-import { beforeEach, test } from "node:test"
+import { after, beforeEach, test } from "node:test"
 import { EventEmitter } from "node:events"
+import { rm } from "node:fs/promises"
+import os from "node:os"
 import path from "node:path"
 import { BailianAuthPlugin, _internal } from "../index.mjs"
 
@@ -11,6 +13,7 @@ const MASKED_KEY = ["sk", "test", "****", "0003"].join("-")
 const MASKED_KEY_2 = ["sk", "test", "****", "0002"].join("-")
 const WORKSPACE_ID = "llm-test"
 const ENDPOINT = `${WORKSPACE_ID}.cn-beijing.maas.aliyuncs.com`
+const TEST_ACCOUNTS_HOME = path.join(os.tmpdir(), "magpie-bailian-plugin-tests")
 
 const API = {
   keys: "zeldaEasy.bailian-dash-workspace.api-key.listApiKeys4Agent",
@@ -78,6 +81,120 @@ function quotaRow(extra = {}) {
   }
 }
 
+function modelTypeRow(extra = {}) {
+  return {
+    model: "qwen4-max",
+    category: "Flagship",
+    capabilities: ["TG", "Reasoning", "VU"],
+    features: ["function-calling"],
+    inferenceMetadata: {
+      request_modality: ["Text", "Image", "Video"],
+      response_modality: ["Text"],
+    },
+    contextWindow: 1_000_000,
+    maxOutputTokens: 131_072,
+    name: "Qwen4-Max",
+    ...extra,
+  }
+}
+
+const MODEL_TYPE_ROWS = [
+  modelTypeRow(),
+  modelTypeRow({
+    model: "qwen3-vl-plus",
+    category: "Visual",
+    capabilities: ["VU", "Reasoning"],
+    name: "Qwen3-VL-Plus",
+  }),
+  modelTypeRow({
+    model: "qwen-image-2.1-pro",
+    category: "Image",
+    capabilities: ["IG"],
+    features: [],
+    inferenceMetadata: {
+      request_modality: ["Text", "Image"],
+      response_modality: ["Image"],
+    },
+    name: "Qwen-Image-2.1-Pro",
+  }),
+  modelTypeRow({
+    model: "wan2.1-t2v-plus",
+    category: "Video",
+    capabilities: ["VG"],
+    features: [],
+    inferenceMetadata: {
+      request_modality: ["Text"],
+      response_modality: ["Video"],
+    },
+    name: "Wan2.1-T2V-Plus",
+  }),
+  modelTypeRow({
+    model: "Qwen3-Embedding-8B",
+    category: "Embeddings",
+    capabilities: ["ME"],
+    features: [],
+    inferenceMetadata: {
+      request_modality: ["Text"],
+      response_modality: [],
+    },
+    name: "Qwen3-Embedding-8B",
+  }),
+  modelTypeRow({
+    model: "Qwen3-Reranker-8B",
+    category: "Embeddings",
+    capabilities: ["TR"],
+    features: [],
+    inferenceMetadata: {
+      request_modality: ["Text"],
+      response_modality: ["Text"],
+    },
+    name: "Qwen3-Reranker-8B",
+  }),
+  modelTypeRow({
+    model: "qwen-audio-3.1-tts-next-a",
+    category: "Audio",
+    capabilities: ["TTS"],
+    features: [],
+    inferenceMetadata: {
+      request_modality: ["Text"],
+      response_modality: ["Audio"],
+    },
+    name: "Qwen-Audio-3.1-TTS-Next-A",
+  }),
+  modelTypeRow({
+    model: "paraformer-v2",
+    category: "Audio",
+    capabilities: ["ASR"],
+    features: [],
+    inferenceMetadata: {
+      request_modality: ["Audio"],
+      response_modality: ["Text"],
+    },
+    name: "Paraformer-V2",
+  }),
+  modelTypeRow({
+    model: "qwen-audio-3.1-live",
+    category: "Audio",
+    capabilities: ["Realtime-Chatting"],
+    features: [],
+    inferenceMetadata: {
+      request_modality: ["Text", "Audio"],
+      response_modality: ["Text", "Audio"],
+    },
+    name: "Qwen-Audio-3.1-Live",
+  }),
+  modelTypeRow({
+    model: "qwen3.8-omni-flash",
+    category: "Multimodal",
+    capabilities: ["Multimodal-Omni"],
+    inferenceMetadata: {
+      request_modality: ["Text", "Image", "Audio", "Video"],
+      response_modality: ["Text", "Audio"],
+    },
+    name: "Qwen3.8-Omni-Flash",
+  }),
+]
+
 async function hooks(options = {}) {
   const saved = []
   const prompts = []
@@ -118,6 +235,7 @@ async function hooks(options = {}) {
       spawn: fakeSpawn(prompts),
       listen: async () => true,
       inContainer: false,
+      accountsHome: TEST_ACCOUNTS_HOME,
       ...options,
     },
   )
@@ -216,6 +334,29 @@ beforeEach(() => {
   globalThis.fetch = async (input, init = {}) => {
     const request = input instanceof Request ? input : new Request(String(input), init)
     const url = new URL(request.url)
+    if (url.hostname === "bailian-cs.console.aliyun.com") {
+      const body = await request.text()
+      const params = JSON.parse(new URLSearchParams(body).get("params") || "{}")
+      const input = params?.Data?.input || {}
+      const pageNo = Number(input.pageNo) || 1
+      const pageSize = Number(input.pageSize) || 50
+      const start = (pageNo - 1) * pageSize
+      return json({
+        data: {
+          DataV2: {
+            data: {
+              success: true,
+              data: {
+                total: MODEL_TYPE_ROWS.length,
+                pageNo,
+                pageSize,
+                list: MODEL_TYPE_ROWS.slice(start, start + pageSize),
+              },
+            },
+          },
+        },
+      })
+    }
     if (url.pathname.endsWith("/models")) {
       const key = request.headers.get("authorization")
       if (key === `Bearer ${FULL_KEY}` || key === `Bearer ${FULL_KEY_2}`) {
@@ -240,6 +381,10 @@ beforeEach(() => {
     }
     return json({})
   }
+})
+
+after(async () => {
+  await rm(TEST_ACCOUNTS_HOME, { recursive: true, force: true })
 })
 
 test("container OAuth hands Magpie the URL and creates a key in one pass", async () => {
@@ -689,15 +834,16 @@ test("parses millisecond quota expiry timestamps", async () => {
   assert.match(card.windows[1].display, /到期 2027\/01\/31/)
 })
 
-test("includes every model type with matching Magpie capabilities", async () => {
+test("maps official model types to Magpie capabilities", async () => {
   cliHandlers.set("usage free", () => [
     quotaRow({ model: "qwen3-vl-plus", type: "Vision" }),
-    quotaRow({ model: "qwen-image-2.1-pro", type: "Vision" }),
+    quotaRow({ model: "qwen-image-2.1-pro", type: "Image" }),
     quotaRow({ model: "wan2.1-t2v-plus", type: "Video" }),
     quotaRow({ model: "Qwen3-Embedding-8B", type: "Embedding" }),
     quotaRow({ model: "Qwen3-Reranker-8B", type: "Rerank" }),
-    quotaRow({ model: "qwen-audio-3.1-tts-next-a", type: "Audio" }),
-    quotaRow({ model: "paraformer-v2", type: "Audio" }),
+    quotaRow({ model: "qwen-audio-3.1-tts-next-a", type: "TTS" }),
+    quotaRow({ model: "paraformer-v2", type: "ASR" }),
+    quotaRow({ model: "qwen-audio-3.1-live", type: "Audio" }),
     quotaRow({ model: "qwen3.8-omni-flash", type: "Multimodal" }),
     quotaRow({ model: "future-chat-model-2027", type: "Other" }),
   ])
@@ -717,6 +863,7 @@ test("includes every model type with matching Magpie capabilities", async () => 
     "Qwen3-Reranker-8B",
     "qwen-audio-3.1-tts-next-a",
     "paraformer-v2",
+    "qwen-audio-3.1-live",
     "qwen3.8-omni-flash",
     "future-chat-model-2027",
   ])
@@ -724,8 +871,10 @@ test("includes every model type with matching Magpie capabilities", async () => 
   const vision = models["qwen3-vl-plus"].capabilities
   assert.equal(vision.input.text, true)
   assert.equal(vision.input.image, true)
+  assert.equal(vision.input.video, true)
   assert.equal(vision.output.text, true)
   assert.equal(vision.output.image, false)
+  assert.equal(vision.output.video, false)
   assert.equal(vision.attachment, true)
   assert.equal(vision.toolcall, true)
 
@@ -760,6 +909,12 @@ test("includes every model type with matching Magpie capabilities", async () => 
   assert.equal(transcription.input.audio, true)
   assert.equal(transcription.output.text, false)
 
+  const audio = models["qwen-audio-3.1-live"].capabilities
+  assert.equal(audio.input.text, true)
+  assert.equal(audio.input.audio, true)
+  assert.equal(audio.output.text, true)
+  assert.equal(audio.output.audio, true)
+
   const omni = models["qwen3.8-omni-flash"].capabilities
   assert.equal(omni.input.text, true)
   assert.equal(omni.input.image, true)
@@ -771,6 +926,104 @@ test("includes every model type with matching Magpie capabilities", async () => 
   const unknown = models["future-chat-model-2027"].capabilities
   assert.equal(unknown.input.text, true)
   assert.equal(unknown.output.text, true)
+})
+
+test("shows the official model type on the quota card", async () => {
+  cliHandlers.set("usage free", () => [
+    quotaRow({ model: "qwen-audio-3.1-live", type: "Audio" }),
+    quotaRow({ model: "qwen-image-2.1-pro", type: "Vision" }),
+  ])
+  const { auth } = await hooks()
+  const card = await auth.usage(async () => ({
+    type: "api",
+    key: FULL_KEY,
+    metadata: { baseURL: `https://${ENDPOINT}/compatible-mode/v1` },
+  }))
+  assert.ok(card.windows.some((item) => item.name.includes("qwen-audio-3.1-live · 语音模型")))
+  assert.ok(card.windows.some((item) => item.name.includes("qwen-image-2.1-pro · 图像生成")))
+})
+
+test("classifies models only from the official type, never from the model id", async () => {
+  cliHandlers.set("usage free", () => [
+    quotaRow({ model: "legacy-image-name-2.1-pro", type: "Text" }),
+    quotaRow({ model: "plain-vision-model", type: "Vision" }),
+    quotaRow({ model: "video-looking-model", type: "Embedding" }),
+  ])
+  const { provider } = await hooks()
+  const models = await provider.models({}, {
+    auth: {
+      type: "api",
+      key: FULL_KEY,
+      metadata: { baseURL: `https://${ENDPOINT}/compatible-mode/v1` },
+    },
+  })
+
+  const imageName = models["legacy-image-name-2.1-pro"].capabilities
+  assert.equal(imageName.input.text, true)
+  assert.equal(imageName.output.text, true)
+  assert.equal(imageName.output.image, false)
+
+  const vision = models["plain-vision-model"].capabilities
+  assert.equal(vision.input.image, true)
+  assert.equal(vision.output.image, true)
+  assert.equal(vision.output.video, true)
+
+  const embedding = models["video-looking-model"].capabilities
+  assert.equal(embedding.input.text, true)
+  assert.equal(embedding.output.text, false)
+  assert.equal(embedding.output.video, false)
+})
+
+test("prefers the official model catalog type over the CLI coarse type", async () => {
+  cliHandlers.set("usage free", () => [
+    quotaRow({ model: "qwen-image-2.1-pro", type: "Text" }),
+    quotaRow({ model: "qwen3-vl-plus", type: "Vision" }),
+    quotaRow({ model: "qwen-audio-3.1-live", type: "Audio" }),
+  ])
+  const { provider } = await hooks()
+  const models = await provider.models({}, {
+    auth: {
+      type: "api",
+      key: FULL_KEY,
+      metadata: { baseURL: `https://${ENDPOINT}/compatible-mode/v1` },
+    },
+  })
+
+  const image = models["qwen-image-2.1-pro"].capabilities
+  assert.equal(image.output.image, true)
+  assert.equal(image.output.text, false)
+
+  const vision = models["qwen3-vl-plus"].capabilities
+  assert.equal(vision.input.image, true)
+  assert.equal(vision.output.text, true)
+  assert.equal(vision.output.image, false)
+
+  const audio = models["qwen-audio-3.1-live"].capabilities
+  assert.equal(audio.input.audio, true)
+  assert.equal(audio.output.audio, true)
+  assert.equal(audio.output.text, true)
+})
+
+test("falls back to the CLI type when the official model catalog is unavailable", async () => {
+  cliHandlers.set("usage free", () => [
+    quotaRow({ model: "qwen4-max", type: "Text" }),
+    quotaRow({ model: "qwen-image-2.1-pro", type: "Vision" }),
+  ])
+  const { provider } = await hooks({
+    fetch: async () => {
+      throw new Error("catalog offline")
+    },
+  })
+  const models = await provider.models({}, {
+    auth: {
+      type: "api",
+      key: FULL_KEY,
+      metadata: { baseURL: `https://${ENDPOINT}/compatible-mode/v1` },
+    },
+  })
+  assert.equal(models["qwen4-max"].capabilities.output.text, true)
+  assert.equal(models["qwen-image-2.1-pro"].capabilities.output.image, true)
+  assert.equal(models["qwen-image-2.1-pro"].capabilities.output.video, true)
 })
 
 test("reads every page of the models catalog", async () => {

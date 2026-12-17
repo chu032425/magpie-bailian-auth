@@ -39,6 +39,15 @@ const PAGE_SIZE = 100
 const MAX_PAGES = 100
 const CATALOG_PAGE_SIZE = 100
 const CATALOG_MAX_PAGES = 10
+const MODEL_TYPES_API =
+  "zeldaHttp.dashscopeModel./zelda/api/v1/modelCenter/listFoundationModels"
+const MODEL_TYPES_URL =
+  `https://bailian-cs.console.aliyun.com/cli/api.json?action=BroadScopeAspnGateway&product=sfm_bailian&api=${encodeURIComponent(MODEL_TYPES_API)}`
+const MODEL_TYPES_REGION = "cn-beijing"
+const MODEL_TYPES_PAGE_SIZE = 50
+const MODEL_TYPES_TIMEOUT = 10_000
+const MODEL_TYPES_TTL = 6 * 60 * 60 * 1000
+const MODEL_TYPES_RETRY = 5 * 60 * 1000
 const MAX_USAGE_ROWS = 20
 
 const LOGIN_CODES = new Set([
@@ -819,71 +828,218 @@ function isAvailableRow(row, now) {
   return true
 }
 
-function modelKind(row) {
-  const type = text(row.modelType).toLowerCase()
-  const id = text(row.modelCode).toLowerCase()
-  const matches = (value, patterns) => patterns.some((pattern) => pattern.test(value))
+const MODEL_TYPE_KINDS = [
+  [/^(?:asr|realtime-asr)$|transcri|speech[-_ ]?to[-_ ]?text|语音识别|语音转文字/, "asr"],
+  [/^(?:tts|realtime-text-to-speech)$|text[-_ ]?to[-_ ]?speech|speech[-_ ]?synth|语音合成|文字转语音/, "tts"],
+  [/rerank|重排|重排序/, "rerank"],
+  [/^(?:me|tr)$|embedding|embedder|vector|嵌入|向量/, "embedding"],
+  [/^(?:vg|video)$|video|视频|文生视频|text[-_ ]?to[-_ ]?video/, "video"],
+  [/^(?:ig|image)$|image|图像|图片|文生图|text[-_ ]?to[-_ ]?image/, "image"],
+  [/multimodal|omni|多模态/, "multimodal"],
+  [/^(?:vu|vision)$|vision|visual|视觉|图像理解|看图/, "vision"],
+  [/^(?:audio|speech|voice)$|audio|speech|voice|语音|音频/, "audio"],
+  [/^(?:tg|text|reasoning|chat)$|text|文本|语言|对话|reasoning/, "text"],
+]
 
-  if (matches(type, [/rerank/, /重排/]) || matches(id, [/rerank/, /reranker/])) return "rerank"
-  if (
-    matches(type, [/embedding/, /vector/, /向量/]) ||
-    matches(id, [/embedding/, /embedder/, /text[-_]?embed/, /(?:^|[-_])bge(?:[-_]|$)/, /(?:^|[-_])m3e(?:[-_]|$)/])
-  ) {
-    return "embedding"
+function normalizeModalities(values) {
+  const result = new Set()
+  for (const value of Array.isArray(values) ? values : []) {
+    const key = text(value).toLowerCase()
+    if (["text", "image", "audio", "video", "pdf"].includes(key)) result.add(key)
   }
+  return result
+}
+
+function officialModelKind(info) {
+  const capabilities = new Set(
+    (Array.isArray(info?.capabilities) ? info.capabilities : [])
+      .map((value) => text(value).toLowerCase())
+      .filter(Boolean),
+  )
+  const has = (...values) => values.some((value) => capabilities.has(value))
+  if (has("asr", "realtime-asr")) return "asr"
   if (
-    matches(type, [/transcri/, /asr/, /speech[-_]?to[-_]?text/, /语音识别/]) ||
-    matches(id, [/transcri/, /asr/, /whisper/, /paraformer/, /sensevoice/, /speech[-_]?to[-_]?text/])
-  ) {
-    return "asr"
-  }
-  if (
-    matches(type, [/tts/, /text[-_]?to[-_]?speech/, /speech[-_]?synth/, /语音合成/]) ||
-    matches(id, [/tts/, /cosyvoice/, /sambert/, /text[-_]?to[-_]?speech/, /speech[-_]?synth/])
+    has("tts", "realtime-text-to-speech", "voice-replication", "realtime-voice-replication")
   ) {
     return "tts"
   }
+  if (has("me", "tr")) return "embedding"
+  if (has("ig")) return "image"
+  if (has("vg")) return "video"
+  if (has("multimodal-omni", "realtime-omni")) return "multimodal"
+  if (has("vu")) return "vision"
+  if (has("tg", "reasoning")) return "text"
+  if (has("realtime-chatting", "realtime-audio-translate")) return "audio"
 
-  if (matches(type, [/video/, /视频/])) return "video"
-  if (matches(type, [/image/, /图像/, /文生图/])) return "image"
-  if (
-    matches(id, [
-      /(?:^|[-_])t2v(?:[-_]|$)/,
-      /(?:^|[-_])i2v(?:[-_]|$)/,
-      /(?:^|[-_])kf2v(?:[-_]|$)/,
-      /(?:^|[-_])s2v(?:[-_]|$)/,
-      /(?:^|[-_])vace(?:[-_]|$)/,
-      /text[-_]?to[-_]?video/,
-      /image[-_]?to[-_]?video/,
-      /cogvideo/,
-      /seedance/,
-      /(?:^|[-_])(?:sora|veo|kling|vidu)(?:[-_]|$)/,
-    ])
-  ) {
-    return "video"
+  const input = info?.input instanceof Set ? info.input : new Set()
+  const output = info?.output instanceof Set ? info.output : new Set()
+  if (output.has("image")) return "image"
+  if (output.has("video")) return "video"
+  if (output.has("audio") && !output.has("text")) return "tts"
+  if (output.has("text")) return input.has("audio") && !input.has("text") ? "asr" : "text"
+  if (output.size === 0 && input.size > 0) return "embedding"
+  return ""
+}
+
+function officialModelCapabilities(info) {
+  if (!info || typeof info !== "object") return null
+  const kind = officialModelKind(info)
+  const input = { text: false, image: false, audio: false, video: false, pdf: false }
+  const output = { text: false, image: false, audio: false, video: false, pdf: false }
+  for (const key of info.input instanceof Set ? info.input : []) {
+    if (key in input) input[key] = true
   }
-  if (
-    matches(id, [
-      /qwen[-_]?image/,
-      /gpt[-_]?image/,
-      /(?:^|[-_])image[-_]?\d/,
-      /(?:^|[-_])t2i(?:[-_]|$)/,
-      /(?:^|[-_])i2i(?:[-_]|$)/,
-      /text[-_]?to[-_]?image/,
-      /image[-_]?gen/,
-      /(?:^|[-_])flux(?:[-_]|$)/,
-      /(?:^|[-_])kolors(?:[-_]|$)/,
-      /stable[-_]?diffusion/,
-      /(?:^|[-_])sdxl(?:[-_]|$)/,
-      /(?:^|[-_])dall[-_]?e(?:[-_]|$)/,
-      /(?:^|[-_])imagen(?:[-_]|$)/,
-      /seedream/,
-      /wanx/,
-    ])
-  ) {
-    return "image"
+  for (const key of info.output instanceof Set ? info.output : []) {
+    if (key in output) output[key] = true
   }
-  return "chat"
+  const hasModalities =
+    Object.values(input).some(Boolean) || Object.values(output).some(Boolean)
+  if (!kind && !hasModalities) return null
+
+  const capabilities = new Set(
+    (Array.isArray(info.capabilities) ? info.capabilities : [])
+      .map((value) => text(value).toLowerCase())
+      .filter(Boolean),
+  )
+  const features = (Array.isArray(info.features) ? info.features : []).map((value) =>
+    text(value).toLowerCase(),
+  )
+  const chat = ["text", "vision", "multimodal", "audio"].includes(kind)
+  const textOutput =
+    kind === "text" ||
+    kind === "vision" ||
+    kind === "multimodal" ||
+    (kind === "audio" && (output.text || output.size === 0))
+  let temperature = false
+  let reasoning = capabilities.has("reasoning")
+  let toolcall = features.some((feature) => /function[-_ ]?call|tool[-_ ]?call/.test(feature))
+  if (chat) {
+    temperature = true
+    toolcall ||= capabilities.has("tg")
+    if (!input.text && !input.image && !input.audio && !input.video) input.text = true
+  }
+  if (textOutput) output.text = true
+  if (["image", "video", "embedding", "tts"].includes(kind)) {
+    if (!input.text && !input.image && !input.audio && !input.video) input.text = true
+  }
+  if (kind === "asr") {
+    input.audio = true
+    for (const key of Object.keys(output)) output[key] = false
+  } else if (kind === "tts") {
+    for (const key of ["text", "image", "video", "pdf"]) output[key] = false
+    output.audio = true
+  } else if (kind === "embedding") {
+    for (const key of Object.keys(output)) output[key] = false
+  } else if (kind === "image") {
+    for (const key of ["text", "audio", "video", "pdf"]) output[key] = false
+    output.image = true
+  } else if (kind === "video") {
+    for (const key of ["text", "image", "pdf"]) output[key] = false
+    output.video = true
+  }
+  return { kind, input, output, temperature, reasoning, toolcall }
+}
+
+function fallbackModelCapabilities(kind) {
+  const input = { text: false, image: false, audio: false, video: false, pdf: false }
+  const output = { text: false, image: false, audio: false, video: false, pdf: false }
+  let temperature = false
+  let reasoning = false
+  let toolcall = false
+
+  if (kind === "text") {
+    temperature = true
+    reasoning = true
+    toolcall = true
+    input.text = true
+    output.text = true
+  } else if (kind === "vision") {
+    temperature = true
+    reasoning = true
+    toolcall = true
+    input.text = true
+    input.image = true
+    output.text = true
+    output.image = true
+    output.video = true
+  } else if (kind === "multimodal") {
+    temperature = true
+    reasoning = true
+    toolcall = true
+    input.text = true
+    input.image = true
+    input.audio = true
+    input.video = true
+    output.text = true
+    output.audio = true
+  } else if (kind === "image") {
+    input.text = true
+    input.image = true
+    output.image = true
+  } else if (kind === "video") {
+    input.text = true
+    input.image = true
+    input.audio = true
+    output.video = true
+  } else if (kind === "embedding" || kind === "rerank") {
+    input.text = true
+  } else if (kind === "audio") {
+    temperature = true
+    input.text = true
+    input.audio = true
+    output.text = true
+    output.audio = true
+  } else if (kind === "tts") {
+    input.text = true
+    output.audio = true
+  } else if (kind === "asr") {
+    input.audio = true
+  }
+  return { kind, input, output, temperature, reasoning, toolcall }
+}
+
+function modelKind(row) {
+  const official = officialModelKind(row?.official)
+  if (official) return official
+  const type = text(row.modelType).toLowerCase()
+  if (!type || type === "-") return "text"
+  for (const [pattern, kind] of MODEL_TYPE_KINDS) {
+    if (pattern.test(type)) return kind
+  }
+  return "text"
+}
+
+function modelTypeLabel(row) {
+  const official = row?.official
+  const kind = officialModelKind(official)
+  if (kind) {
+    const labels = {
+      text: "文本模型",
+      vision: "视觉理解",
+      multimodal: "多模态",
+      image: "图像生成",
+      video: "视频生成",
+      embedding: "向量/重排",
+      tts: "语音合成",
+      asr: "语音识别",
+      audio: "语音模型",
+    }
+    return labels[kind] || text(official?.category) || text(row?.modelType)
+  }
+  const fallback = modelKind(row)
+  const labels = {
+    text: "文本模型",
+    vision: "视觉/图像/视频",
+    multimodal: "多模态",
+    image: "图像生成",
+    video: "视频生成",
+    embedding: "向量/重排",
+    rerank: "重排序",
+    tts: "语音合成",
+    asr: "语音识别",
+    audio: "语音模型",
+  }
+  return labels[fallback] || text(row?.modelType)
 }
 
 function modelRows(rows, now = Date.now()) {
@@ -967,15 +1123,15 @@ function prettyModelName(id) {
 }
 
 const MODEL_INFO = {
-  "qwen4-max": { context: 1_000_000, output: 262_144, image: true },
-  "qwen4-35b-a3b": { context: 1_000_000, output: 65_536, image: true },
-  "qwen3.7-plus": { context: 1_000_000, output: 65_536, image: true },
+  "qwen4-max": { context: 1_000_000, output: 262_144 },
+  "qwen4-35b-a3b": { context: 1_000_000, output: 65_536 },
+  "qwen3.7-plus": { context: 1_000_000, output: 65_536 },
   "qwen3.7-max": { context: 1_000_000, output: 65_536 },
-  "glm-5.4": { context: 1_000_000, output: 131_072, image: true },
+  "glm-5.4": { context: 1_000_000, output: 131_072 },
   "glm-5.3": { context: 1_000_000, output: 131_072 },
-  "kimi-k3.1-pro": { context: 256_000, output: 32_000, image: true },
-  "deepseek-v4.1-flash": { context: 384_000, output: 384_000, image: true },
-  "deepseek-v4.1-flash-1017": { context: 384_000, output: 384_000, image: true },
+  "kimi-k3.1-pro": { context: 256_000, output: 32_000 },
+  "deepseek-v4.1-flash": { context: 384_000, output: 384_000 },
+  "deepseek-v4.1-flash-1017": { context: 384_000, output: 384_000 },
   "qwen-mt-uni": { context: 128_000, output: 8_192 },
   "decision-model": { context: 128_000, output: 8_192 },
 }
@@ -983,66 +1139,28 @@ const MODEL_INFO = {
 function makeModel(id, row, baseURL, catalog) {
   const known = MODEL_INFO[id] ?? {}
   const kind = modelKind(row)
-  const modelLabel = `${id} ${row.modelType ?? ""}`
-  const omni = /(?:^|[-_.])omni(?:[-_.]|$)/i.test(modelLabel)
-  const multimodal =
-    known.image === true ||
-    /(?:^|[-_.])(?:vl|vision|omni|multimodal|ocr)(?:[-_.]|$)|多模态/i.test(modelLabel)
-  const audioChat = omni || /(?:^|[-_.])(?:audio|realtime)(?:[-_.]|$)|语音/i.test(modelLabel)
-  const editImage = /(?:edit|inpaint|outpaint|i2i|image[-_]?to[-_]?image|reference|refine|relight|background)/i.test(id)
-  const imageVideo = /(?:i2v|kf2v|image[-_]?to[-_]?video|vace|reference)/i.test(id)
-  const input = { text: kind !== "asr", image: false, audio: false, video: false, pdf: false }
-  const output = { text: false, image: false, audio: false, video: false, pdf: false }
-  let temperature = false
-  let reasoning = false
-  let toolcall = false
-
-  if (kind === "chat") {
-    temperature = true
-    reasoning = !/mt-uni|decision-model/i.test(id)
-    toolcall = true
-    input.text = true
-    input.image = multimodal
-    input.audio = audioChat
-    input.video = omni
-    output.text = true
-    output.audio = audioChat
-  } else if (kind === "image") {
-    input.text = true
-    input.image = editImage
-    output.image = true
-  } else if (kind === "video") {
-    input.text = true
-    input.image = imageVideo
-    input.audio = /s2v|speech[-_]?to[-_]?video|audio[-_]?to[-_]?video/i.test(id)
-    output.video = true
-  } else if (kind === "embedding") {
-    input.text = true
-    input.image = multimodal
-  } else if (kind === "tts") {
-    input.text = true
-    output.audio = true
-  } else if (kind === "asr") {
-    input.text = false
-    input.audio = true
-  }
-
-  const attachment = input.image
+  const official = officialModelCapabilities(row?.official)
+  const caps = official ?? fallbackModelCapabilities(kind)
+  const attachment = caps.input.image
   return {
     id,
-    name: text(catalog?.name) || prettyModelName(id),
+    name: text(row?.official?.name) || text(catalog?.name) || prettyModelName(id),
     api: { id, url: baseURL, npm: SDK },
     limit: {
-      context: finite(catalog?.context_length) ?? known.context ?? 256_000,
-      output: known.output ?? 32_000,
+      context:
+        finite(catalog?.context_length) ??
+        finite(row?.official?.context) ??
+        known.context ??
+        256_000,
+      output: known.output ?? finite(row?.official?.outputLimit) ?? 32_000,
     },
     capabilities: {
-      temperature,
-      reasoning,
+      temperature: caps.temperature,
+      reasoning: caps.reasoning,
       attachment,
-      toolcall,
-      input,
-      output,
+      toolcall: caps.toolcall,
+      input: caps.input,
+      output: caps.output,
       interleaved: false,
     },
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
@@ -1090,6 +1208,8 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const fetchImpl = typeof options.fetch === "function" ? options.fetch : (...args) => globalThis.fetch(...args)
   const now = typeof options.now === "function" ? options.now : () => Date.now()
   const homeDir = text(options.bailianHome) || bailianHome()
+  const accountsHome =
+    options.accountsHome === false ? "" : text(options.accountsHome) || userHome()
   const explicitCli = text(options.cliCommand) || text(process.env.BAILIAN_CLI)
   const cliCommand = explicitCli || "bl"
   const cliWorkdir = text(options.cliWorkdir) || undefined
@@ -1097,6 +1217,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const workspacesCache = new Map()
   const workspaceScopesCache = new Map()
   const quotaCache = new Map()
+  const modelTypesCache = { at: 0, map: new Map() }
+  let modelTypesFailedAt = 0
+  let modelTypesLoading = null
   let autoStopRunning = false
   let autoStopResult = null
 
@@ -1138,7 +1261,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   // Each sign-in gets its own CLI config dir, so adding an account never
   // reuses the previous account's OAuth session.
   async function newLoginHome() {
-    const base = userHome()
+    const base = accountsHome
     if (!base) return homeDir
     const dir = path.join(base, ".magpie", "bailian-accounts", randomUUID())
     await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -1707,6 +1830,111 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
+  async function fetchModelTypes(signal) {
+    const page = async (pageNo) => {
+      const params = JSON.stringify({
+        Api: MODEL_TYPES_API,
+        V: "1.0",
+        Data: {
+          input: {
+            pageNo,
+            pageSize: MODEL_TYPES_PAGE_SIZE,
+            group: false,
+          },
+          cornerstoneParam: {
+            protocol: "V2",
+            console: "ONE_CONSOLE",
+            productCode: "p_efm",
+            switchUserType: 3,
+            consoleSite: "BAILIAN_ALIYUN",
+          },
+        },
+      })
+      const timeout = AbortSignal.timeout(MODEL_TYPES_TIMEOUT)
+      const response = await fetchImpl(MODEL_TYPES_URL, {
+        method: "POST",
+        headers: {
+          accept: "*/*",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({ params, region: MODEL_TYPES_REGION }).toString(),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      })
+      if (!response.ok) throw new Error(`模型目录请求失败（HTTP ${response.status}）`)
+      let json
+      try {
+        json = await response.json()
+      } catch {
+        throw new Error("模型目录返回了无效 JSON")
+      }
+      const payload = json?.data?.DataV2?.data ?? json?.data?.dataV2?.data
+      if (!payload?.success) throw new Error(text(payload?.message) || "模型目录请求失败")
+      return payload.data ?? {}
+    }
+
+    const first = await page(1)
+    const total = finite(first?.total) ?? 0
+    const pageCount =
+      total > 0 ? Math.min(Math.ceil(total / MODEL_TYPES_PAGE_SIZE), 50) : 1
+    const pages = [first]
+    if (pageCount > 1) {
+      const rest = await Promise.all(
+        Array.from({ length: pageCount - 1 }, (_, index) => page(index + 2)),
+      )
+      pages.push(...rest)
+    }
+
+    const map = new Map()
+    for (const data of pages) {
+      for (const item of Array.isArray(data?.list) ? data.list : []) {
+        const id = text(item?.model).toLowerCase()
+        if (!id) continue
+        map.set(id, {
+          category: text(item.category),
+          capabilities: Array.isArray(item.capabilities)
+            ? item.capabilities.map((value) => text(value)).filter(Boolean)
+            : [],
+          features: Array.isArray(item.features)
+            ? item.features.map((value) => text(value)).filter(Boolean)
+            : [],
+          input: normalizeModalities(item?.inferenceMetadata?.request_modality),
+          output: normalizeModalities(item?.inferenceMetadata?.response_modality),
+          name: text(item.name),
+          context: finite(item.contextWindow) ?? finite(item.modelInfo?.contextWindow),
+          outputLimit: finite(item.maxOutputTokens) ?? finite(item.modelInfo?.maxOutputTokens),
+        })
+      }
+    }
+    if (!map.size) throw new Error("模型目录为空")
+    return map
+  }
+
+  async function loadModelTypes(signal) {
+    if (modelTypesCache.map.size && now() - modelTypesCache.at <= MODEL_TYPES_TTL) {
+      return modelTypesCache.map
+    }
+    if (modelTypesFailedAt && now() - modelTypesFailedAt <= MODEL_TYPES_RETRY) {
+      return modelTypesCache.map
+    }
+    if (modelTypesLoading) return modelTypesLoading
+    modelTypesLoading = (async () => {
+      try {
+        const map = await fetchModelTypes(signal)
+        modelTypesCache.at = now()
+        modelTypesCache.map = map
+        modelTypesFailedAt = 0
+        return map
+      } catch (error) {
+        if (error?.name !== "AbortError") modelTypesFailedAt = now()
+        debugLog("modelTypes", error)
+        return modelTypesCache.map
+      } finally {
+        modelTypesLoading = null
+      }
+    })()
+    return modelTypesLoading
+  }
+
   async function listQuotaRows(signal, home = lastLoginHome) {
     const json = await runCliJson(["usage", "free", "--all"], { signal, home })
     const list = Array.isArray(json) ? json : Array.isArray(json?.quotas) ? json.quotas : []
@@ -1767,6 +1995,13 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const home = accountHome(auth)
     await ensureLogin(signal, home)
     const rows = await listQuotaRows(signal, home)
+    const types = await loadModelTypes(signal)
+    if (types.size) {
+      for (const row of rows) {
+        const info = types.get(text(row.modelCode).toLowerCase())
+        if (info) row.official = info
+      }
+    }
     quotaCache.set(cacheKey, { at: now(), rows })
     return { auth, rows }
   }
@@ -1873,8 +2108,9 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       const expiry = expiryText(row.expiresAt, now())
       if (expiry) pieces.push(`到期 ${expiry}`)
       const stopLabel = row.freeTierOnly === "true" ? "是" : row.freeTierOnly === "false" ? "否" : "未知"
+      const typeLabel = modelTypeLabel(row)
       windows.push({
-        name: `${row.modelCode}${row.modelType ? ` · ${row.modelType}` : ""} · 用完即停：${stopLabel}`,
+        name: `${row.modelCode}${typeLabel ? ` · ${typeLabel}` : ""} · 用完即停：${stopLabel}`,
         used: percent,
         amount: used ?? 0,
         limit: total,
