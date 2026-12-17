@@ -17,6 +17,7 @@ const GET_KEY_API = "zeldaEasy.bailian-dash-workspace.api-key.getApiKey4Agent"
 const LIST_WORKSPACES_API = "zeldaEasy.bailian-dash-workspace.space.listMyWorkSpaces"
 const CREATE_KEY_API = "zeldaEasy.bailian-dash-workspace.api-key.createApiKey4AgentV4"
 const CREATE_KEY_ID = "__create_bailian_api_key__"
+const REAUTHORIZE_ID = "__reauth_bailian_account__"
 const CREATE_KEY_DESCRIPTION = "Magpie"
 const CLI_PACKAGE = "bailian-cli@2.22.0"
 const CLI_VERSION = "2.22.0"
@@ -28,6 +29,7 @@ const CLI_LOGIN_WAIT_TIMEOUT = 180_000
 const CLI_LOGIN_CONFIRM_WAIT = 20_000
 const LOGIN_SETTLE_GRACE = 15_000
 const LOGIN_POLL_INTERVAL = 500
+const CLIENT_CREATE_RETRY_TTL = 30 * 60 * 1000
 const CALLBACK_HOST = "127.0.0.1"
 const CALLBACK_PORT = 12345
 const CALLBACK_PATH = "/oauth/callback"
@@ -242,6 +244,24 @@ async function fileExists(file) {
   } catch {
     return false
   }
+}
+
+async function isContainerRuntime() {
+  if (
+    process.env.container ||
+    process.env.CONTAINER_SANDBOX_MOUNT_POINT ||
+    process.env.KUBERNETES_SERVICE_HOST
+  ) {
+    return true
+  }
+  if (process.platform !== "linux") return false
+  if ((await fileExists("/.dockerenv")) || (await fileExists("/run/.containerenv"))) return true
+  for (const file of ["/proc/1/cgroup", "/proc/self/cgroup"]) {
+    try {
+      if (/docker|containerd|kubepods|podman|lxc/i.test(await readFile(file, "utf8"))) return true
+    } catch {}
+  }
+  return false
 }
 
 async function whichCommand(command, extraDirs = []) {
@@ -1012,10 +1032,15 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   const openBrowserImpl =
     typeof options.openBrowser === "function" ? options.openBrowser : (url) => openBrowser(url)
   const listenImpl = typeof options.listen === "function" ? options.listen : listenForCallback
+  const inContainer =
+    typeof options.inContainer === "boolean" ? options.inContainer : await isContainerRuntime()
   const cli = { path: null, installing: null, installError: null }
   const lastHomeFile =
     !injectedRunner && userHome() ? path.join(userHome(), ".magpie", "bailian-last-home") : ""
   let lastLoginHome = homeDir
+  let clientCreateHome = ""
+  let clientCreateAt = 0
+  let localReauthHome = ""
   if (lastHomeFile) {
     try {
       lastLoginHome = text(await readFile(lastHomeFile, "utf8")) || homeDir
@@ -1023,7 +1048,17 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       // No previous login home.
     }
   }
-  const login = { child: null, url: "", pending: false, generation: 0, output: "", exitCode: null, exited: false, home: homeDir }
+  const login = {
+    child: null,
+    url: "",
+    pending: false,
+    generation: 0,
+    output: "",
+    exitCode: null,
+    exited: false,
+    callbackError: "",
+    home: homeDir,
+  }
 
   function accountHome(auth) {
     return text(auth?.metadata?.cliHome) || homeDir
@@ -1035,7 +1070,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const base = userHome()
     if (!base) return homeDir
     const dir = path.join(base, ".magpie", "bailian-accounts", randomUUID())
-    await mkdir(dir, { recursive: true })
+    await mkdir(dir, { recursive: true, mode: 0o700 })
     return dir
   }
 
@@ -1050,6 +1085,23 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     } catch {
       // Remembering the home is best-effort.
     }
+  }
+
+  // The client-browser OAuth flow ends in a callback, after which Magpie
+  // cannot show another prompt. Keep the CLI session in memory so a Retry
+  // can finish creating the key without authorizing the account again.
+  function clearClientCreateHome(home = clientCreateHome) {
+    if (!clientCreateHome || !home || clientCreateHome === home) {
+      clientCreateHome = ""
+      clientCreateAt = 0
+    }
+  }
+
+  function pendingClientCreateHome() {
+    if (!clientCreateHome) return ""
+    if (now() - clientCreateAt <= CLIENT_CREATE_RETRY_TTL) return clientCreateHome
+    clearClientCreateHome()
+    return ""
   }
 
   function cliEnv(home = homeDir) {
@@ -1290,8 +1342,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   }
 
   async function manualInstallGuide() {
-    const container = Boolean(process.env.container || process.env.CONTAINER_SANDBOX_MOUNT_POINT) ||
-      (process.platform === "linux" && (await fileExists("/.dockerenv") || await fileExists("/run/.containerenv")))
+    const container = await isContainerRuntime()
     const dir = cliInstallDirs()[0]
     for (const manager of ["npm", "pnpm", "bun"]) {
       const executable = await whichCommand(manager, cliSearchDirs())
@@ -1354,6 +1405,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     login.output = ""
     login.exitCode = null
     login.exited = false
+    login.callbackError = ""
     login.inputFailed = false
     login.home = text(home) || homeDir
     const generation = ++login.generation
@@ -1414,6 +1466,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
   }
 
   function cliLoginErrorText(output) {
+    if (login.callbackError) return login.callbackError
     if (output.trim()) return output
     if (login.inputFailed) return "CLI 输入管道已关闭，回调未能送达。"
     if (login.exited && login.exitCode === 0) return "CLI 已正常退出，但 auth status 未确认控制台会话。请在 Magpie 所在环境检查 bl auth status --output json。"
@@ -1464,7 +1517,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       const status = await authStatus(signal, undefined, login.home).catch(() => null)
       signal?.throwIfAborted()
       if (hasConsoleAuth(status)) return true
-      if (login.inputFailed || (login.exited && login.exitCode !== 0)) return false
+      if (login.callbackError || login.inputFailed || (login.exited && login.exitCode !== 0)) return false
       if (!login.pending) {
         closedAt ||= Date.now()
         const grace = login.exitCode === 0 ? LOGIN_SETTLE_GRACE : Math.min(LOGIN_SETTLE_GRACE, 5_000)
@@ -1494,7 +1547,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     const link = login.url ? `授权链接：${accountLoginUrl()}\n` : ""
     const message =
       `${reason ? `${reason}\n` : ""}${link}` +
-      "已尝试在默认浏览器打开阿里云授权页。完成登录和授权后点“已完成授权”，插件会自动继续读取 API Key；" +
+      "已尝试在默认浏览器打开阿里云授权页。完成登录和授权后点“已完成授权”，插件会读取 API Key 列表，供你选择或新建；" +
       "如果浏览器没有打开，点“重新打开浏览器”；回调失败则改用粘贴回调 URL。"
     return {
       type: "select",
@@ -1509,11 +1562,11 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     }
   }
 
-  async function beginAuthorize({ reopen = false, home = lastLoginHome } = {}) {
+  async function beginAuthorize({ reopen = false, fresh = false, home = lastLoginHome } = {}) {
     const status = await authStatus(undefined, undefined, home)
     if (hasConsoleAuth(status)) return null
-    if (!(login.pending && login.child)) {
-      await startLogin(false, undefined, home)
+    if (fresh || !(login.pending && login.child)) {
+      await startLogin(fresh, undefined, home)
       if (!(await waitForLoginUrl())) {
         throw cliError(login.output || "无法获取百炼 OAuth 登录链接，请确认 bailian CLI 可用", { code: "cli-login-failed" })
       }
@@ -1554,13 +1607,24 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       const code = text(query.get("code"))
       const state = text(query.get("state"))
       const error = text(query.get("error_description")) || text(query.get("error"))
+      let expectedState = ""
+      try {
+        expectedState = new URL(login.url).searchParams.get("state") || ""
+      } catch {}
       const escape = (value) =>
         String(value).replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`)
       const page = (title, detail) =>
         `<!doctype html><meta charset="utf-8"><title>${title}</title>` +
         `<body style="font:16px/1.6 system-ui;padding:40px">` +
         `<h2>${title}</h2><p>${escape(detail)}</p></body>`
+      if (!expectedState || state !== expectedState) {
+        response.writeHead(400, { "content-type": "text/html; charset=utf-8" }).end(
+          page("回调不属于本次登录", "请回到 Magpie 重新发起登录。"),
+        )
+        return
+      }
       if (error) {
+        login.callbackError = error
         response.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(
           page("登录失败", error),
         )
@@ -1574,6 +1638,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       }
       const callback = new URLSearchParams({ code, state })
       const submitted = submitLoginUrl(`${CALLBACK_ORIGIN}${CALLBACK_PATH}?${callback}`)
+      if (!submitted) login.callbackError = cliLoginErrorText(login.output)
       response
         .writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
         .end(
@@ -2135,7 +2200,7 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       const label = accountLabel(key, resolved.workspaceName)
       const uid = `bailian:${key.id}`
       const stamp = new Date(now()).toISOString()
-      return {
+      const result = {
         type: "success",
         key: fullKey,
         accountId: label,
@@ -2160,6 +2225,8 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           signedInAt: stamp,
         },
       }
+      clearClientCreateHome(home)
+      return result
     } catch (error) {
       return { type: "failed", error: failureMessage(error) }
     }
@@ -2182,6 +2249,89 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     return installPrompt()
   }
 
+  async function keyPrompt(inputs = {}, home = lastLoginHome) {
+    const keys = await getKeys(undefined, false, home)
+    const keyId = text(inputs.keyId)
+    if (!keyId) {
+      const options = keys.map((key) => ({
+        value: key.id,
+        label: accountLabel(key, key.workspaceName),
+        hint: [
+          key.workspaceId ? `空间 ${key.workspaceId}` : "",
+          key.maskedKey ? `Key ${key.maskedKey}` : "",
+          key.blocked ? "已禁用" : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      }))
+      options.push({
+        value: CREATE_KEY_ID,
+        label: "新建 API Key",
+        hint: "创建一个新 Key，不影响已有 Key",
+      })
+      options.push({
+        value: REAUTHORIZE_ID,
+        label: "重新授权其他阿里云账号",
+        hint: "打开新的授权页；本次已保存的授权仍会保留",
+      })
+      return {
+        type: "select",
+        key: "keyId",
+        message: keys.length
+          ? "选择要使用的百炼 API Key，或创建一个新 Key"
+          : "还没有可用的 API Key，可以直接创建一个新 Key",
+        messages: {
+          zh: keys.length
+            ? "选择要使用的百炼 API Key，或创建一个新 Key"
+            : "还没有可用的 API Key，可以直接创建一个新 Key",
+        },
+        options,
+      }
+    }
+
+    if (keyId === CREATE_KEY_ID) {
+      if (!text(inputs.createWorkspaceId)) {
+        let scopes = []
+        try {
+          scopes = await getWorkspaceScopes(undefined, false, home)
+        } catch (error) {
+          debugLog("createWorkspaceScopes", error)
+        }
+        if (scopes.length > 1) {
+          return {
+            type: "select",
+            key: "createWorkspaceId",
+            message: "选择新建 API Key 所属的业务空间",
+            messages: { zh: "选择新建 API Key 所属的业务空间" },
+            options: scopes.map((workspace) => ({
+              value: workspace.workspaceId,
+              label: workspace.workspaceName || workspace.workspaceId,
+              hint: [workspace.workspaceId, workspace.default ? "默认空间" : ""]
+                .filter(Boolean)
+                .join(" · "),
+            })),
+          }
+        }
+      }
+      return null
+    }
+
+    const key = keys.find((item) => item.id === keyId)
+    if (!key) throw new BailianError("选择的 API Key 已不存在，请重新登录")
+    if (isMaskedKey(key.key) && !text(inputs.fullKey)) {
+      return {
+        type: "password",
+        key: "fullKey",
+        message: `该 API Key 只显示脱敏值（${key.maskedKey || "已隐藏"}）。请粘贴完整 Key，或返回上一步选择“新建 API Key”。`,
+        messages: {
+          zh: `该 API Key 只显示脱敏值（${key.maskedKey || "已隐藏"}）。请粘贴完整 Key，或返回上一步选择“新建 API Key”。`,
+        },
+        placeholder: "sk-…",
+      }
+    }
+    return null
+  }
+
   const selectKeyLabel = "选择 API Key（本机登录或已授权）"
   const method = {
     type: "api",
@@ -2191,6 +2341,28 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
     async ask(inputs = {}) {
       const install = await askInstall(inputs)
       if (install) return install
+      const keyId = text(inputs.keyId)
+      if (keyId !== REAUTHORIZE_ID) localReauthHome = ""
+      if (keyId === REAUTHORIZE_ID) {
+        let ready = false
+        if (localReauthHome) {
+          try {
+            ready = await signedIn(localReauthHome)
+          } catch (error) {
+            if (!isLoginError(error)) throw error
+          }
+        }
+        if (localReauthHome && ready) {
+          localReauthHome = ""
+          return keyPrompt({ ...inputs, keyId: "" })
+        }
+        if (!localReauthHome) {
+          localReauthHome = await newLoginHome()
+          await rememberLoginHome(localReauthHome)
+          const prompt = await beginAuthorize({ fresh: true, home: localReauthHome })
+          if (prompt) return prompt
+        }
+      }
       const callback = text(inputs.oauthCallback)
       const ready = text(inputs.oauthReady)
       if (!(await signedIn())) {
@@ -2221,102 +2393,109 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
           if (prompt) return prompt
         }
       }
-      const keys = await getKeys(undefined)
-      const keyId = text(inputs.keyId)
-      if (!keyId) {
-        const options = keys.map((key) => ({
-          value: key.id,
-          label: accountLabel(key, key.workspaceName),
-          hint: [
-            key.workspaceId ? `空间 ${key.workspaceId}` : "",
-            key.maskedKey ? `Key ${key.maskedKey}` : "",
-            key.blocked ? "已禁用" : "",
-          ]
-            .filter(Boolean)
-            .join(" · "),
-        }))
-        options.push({
-          value: CREATE_KEY_ID,
-          label: "新建 API Key（自动导入）",
-          hint: "创建一个新 Key，不影响已有 Key",
-        })
-        return {
-          type: "select",
-          key: "keyId",
-          message: keys.length
-            ? "选择要使用的百炼 API Key，或创建一个新 Key"
-            : "还没有可用的 API Key，可以直接创建一个新 Key",
-          messages: {
-            zh: keys.length
-              ? "选择要使用的百炼 API Key，或创建一个新 Key"
-              : "还没有可用的 API Key，可以直接创建一个新 Key",
-          },
-          options,
+      if (localReauthHome) {
+        let ready = false
+        try {
+          ready = await signedIn(localReauthHome)
+        } catch (error) {
+          if (!isLoginError(error)) throw error
+        }
+        if (ready) {
+          localReauthHome = ""
+          return keyPrompt({ ...inputs, keyId: "" })
         }
       }
-
-      if (keyId === CREATE_KEY_ID) {
-        if (!text(inputs.createWorkspaceId)) {
-          let scopes = []
-          try {
-            scopes = await getWorkspaceScopes(undefined, false)
-          } catch (error) {
-            debugLog("createWorkspaceScopes", error)
-          }
-          if (scopes.length > 1) {
-            return {
-              type: "select",
-              key: "createWorkspaceId",
-              message: "选择新建 API Key 所属的业务空间",
-              messages: { zh: "选择新建 API Key 所属的业务空间" },
-              options: scopes.map((workspace) => ({
-                value: workspace.workspaceId,
-                label: workspace.workspaceName || workspace.workspaceId,
-                hint: [workspace.workspaceId, workspace.default ? "默认空间" : ""]
-                  .filter(Boolean)
-                  .join(" · "),
-              })),
-            }
-          }
-        }
-        return null
-      }
-
-      const key = keys.find((item) => item.id === keyId)
-      if (!key) throw new BailianError("选择的 API Key 已不存在，请重新登录")
-      if (isMaskedKey(key.key) && !text(inputs.fullKey)) {
-        return {
-          type: "password",
-          key: "fullKey",
-          message: `该 API Key 只显示脱敏值（${key.maskedKey || "已隐藏"}）。请粘贴完整 Key，或返回上一步选择“新建 API Key”。`,
-          messages: {
-            zh: `该 API Key 只显示脱敏值（${key.maskedKey || "已隐藏"}）。请粘贴完整 Key，或返回上一步选择“新建 API Key”。`,
-          },
-          placeholder: "sk-…",
-        }
-      }
-      return null
+      return keyPrompt(inputs)
     },
     authorize,
   }
 
-  async function finishClientLogin(signal, home = lastLoginHome) {
-    const keys = (await getKeys(signal, true, home)).filter((key) => !key.blocked)
-    if (!keys.length) {
-      return { type: "failed", error: `已完成阿里云授权。请选择登录方式“${selectKeyLabel}”，再选择“新建 API Key（自动导入）”。` }
+  async function finishClientLogin(home, { signal } = {}) {
+    const dir = text(home)
+    if (!dir) return { type: "failed", error: "阿里云授权已保存，但找不到本次登录的 CLI 会话。" }
+    clientCreateHome = dir
+    clientCreateAt = now()
+    return authorize({ keyId: CREATE_KEY_ID }, { signal }, dir)
+  }
+
+  async function finishClientCallback(value, { expectedState = "", child, home, signal } = {}) {
+    const pasted = text(value)
+    if (pasted) {
+      let callback
+      try {
+        callback = new URL(pasted)
+      } catch {}
+      const state = callback?.searchParams.get("state") || ""
+      if (
+        callback?.origin === CALLBACK_ORIGIN &&
+        callback.pathname === CALLBACK_PATH &&
+        expectedState &&
+        callback.searchParams.getAll("state").length === 1 &&
+        state === expectedState &&
+        callback.searchParams.has("error")
+      ) {
+        return {
+          type: "failed",
+          error: callback.searchParams.get("error_description") || callback.searchParams.get("error") || "阿里云未批准本次授权。",
+        }
+      }
+      if (
+        callback?.origin !== CALLBACK_ORIGIN ||
+        callback.pathname !== CALLBACK_PATH ||
+        !expectedState ||
+        callback.searchParams.getAll("state").length !== 1 ||
+        state !== expectedState ||
+        callback.searchParams.getAll("code").length !== 1 ||
+        !callback.searchParams.get("code")?.trim()
+      ) {
+        return { type: "failed", error: "回调地址无效或不属于本次登录。请重新授权，并粘贴含 code 和 state 的完整回调地址。" }
+      }
+      if (login.child && child !== login.child) return { type: "failed", error: "本次登录进程已结束，请用新授权页面生成的回调地址重试。" }
+      const query = new URLSearchParams({ code: callback.searchParams.get("code"), state })
+      if (!submitLoginUrl(`${CALLBACK_ORIGIN}${CALLBACK_PATH}?${query}`)) {
+        return { type: "failed", error: cliLoginErrorText(login.output) }
+      }
     }
-    if (keys.length !== 1 || isMaskedKey(keys[0].key)) {
-      return { type: "failed", error: `阿里云授权已保存。请选择登录方式“${selectKeyLabel}”完成 Key 设置，无需再次授权。` }
-    }
-    return authorize({ keyId: keys[0].id }, { signal }, home)
+    if (login.child && child !== login.child) return { type: "failed", error: "本次登录进程已结束，请重新授权。" }
+    if (!(await waitForLogin(signal))) return { type: "failed", error: cliLoginErrorText(login.output) }
+    if (login.child && child !== login.child) return { type: "failed", error: "本次登录进程已结束，请重新授权。" }
+    return finishClientLogin(home, { signal })
   }
 
   const clientBrowserMethod = {
     type: "oauth",
-    label: "在客户端浏览器授权",
-    ask: askInstall,
-    async authorize(_inputs, { signal } = {}) {
+    label: inContainer ? "阿里云登录（容器内粘贴回调）" : "阿里云一键登录（自动新建 Key）",
+    labels: {
+      zh: inContainer ? "阿里云登录（容器内粘贴回调）" : "阿里云一键登录（自动新建 Key）",
+      "zh-TW": inContainer ? "阿里雲登入（容器內貼上回呼）" : "阿里雲一鍵登入（自動新建 Key）",
+    },
+    async ask(inputs = {}) {
+      const install = await askInstall(inputs)
+      if (install) return install
+      return null
+    },
+    async authorize(_inputs = {}, { signal } = {}) {
       if (cli.installing) return { type: "failed", error: "百炼 CLI 正在安装，请返回查看安装结果。" }
+      const pendingHome = pendingClientCreateHome()
+      if (pendingHome) {
+        let ready = false
+        try {
+          ready = await signedIn(pendingHome)
+        } catch (error) {
+          if (!isLoginError(error)) throw error
+        }
+        if (ready) {
+          return {
+            url: "",
+            instructions: "授权已保存，正在自动新建百炼 API Key…",
+            method: "auto",
+            async callback(_value, { signal } = {}) {
+              return finishClientLogin(pendingHome, { signal })
+            },
+          }
+        }
+        clearClientCreateHome(pendingHome)
+      }
       const deadline = AbortSignal.timeout(15_000)
       const startup = signal ? AbortSignal.any([signal, deadline]) : deadline
       let stage = "获取阿里云授权链接"
@@ -2337,30 +2516,42 @@ export async function BailianAuthPlugin({ client, magpie } = {}, options = {}) {
       }
       const child = login.child
       if (!child) return { type: "failed", error: "百炼 CLI 登录进程已结束，请重新授权。" }
+      let listening = false
+      if (!inContainer) {
+        try {
+          listening = Boolean(await listenImpl())
+        } catch (error) {
+          debugLog("login.listen", error)
+        }
+      }
+      if (listening) {
+        return {
+          url: accountLoginUrl(),
+          instructions: "已打开阿里云授权页。完成登录后，插件会自动新建一个百炼 API Key 并直接完成登录，不需要粘贴回调地址或再点重试。",
+          method: "auto",
+          async callback(value, { signal } = {}) {
+            return finishClientCallback(value, {
+              expectedState: target.searchParams.get("state"),
+              child,
+              home,
+              signal,
+            })
+          },
+        }
+      }
       return {
         url: accountLoginUrl(),
-        instructions: "请在下方“验证码”框中粘贴完整回调地址，不要只填 code。完成阿里云授权后，即使页面无法访问，也请复制浏览器地址栏里的整个 URL（含 code 和 state）。",
+        instructions: inContainer
+          ? "Magpie 运行在容器中，客户端浏览器打不开容器的 127.0.0.1 回调。请在下方输入框粘贴完整回调地址（界面可能标为“验证码”，不要只填 code）；完成后插件会自动新建一个百炼 API Key。"
+          : "本地回调端口不可用，请在下方输入框粘贴完整回调地址（含 code 和 state）；完成后插件会自动新建一个百炼 API Key。",
         method: "code",
         async callback(value, { signal } = {}) {
-          let callback
-          try {
-            callback = new URL(text(value))
-          } catch {}
-          if (callback?.origin === CALLBACK_ORIGIN && callback.pathname === CALLBACK_PATH && callback.searchParams.get("state") === target.searchParams.get("state") && callback.searchParams.has("error")) {
-            return { type: "failed", error: "阿里云未批准本次授权，请在浏览器重新登录并同意授权。" }
-          }
-          if (callback?.origin !== CALLBACK_ORIGIN || callback.pathname !== CALLBACK_PATH || callback.searchParams.getAll("code").length !== 1 || !callback.searchParams.get("code")?.trim() || callback.searchParams.getAll("state").length !== 1 || callback.searchParams.get("state") !== target.searchParams.get("state")) {
-            return { type: "failed", error: "回调地址无效或不属于本次登录。请重新授权，并粘贴含 code 和 state 的完整回调地址。" }
-          }
-          if (child !== login.child) return { type: "failed", error: "本次登录进程已结束，请用新授权页面生成的回调地址重试。" }
-          const query = new URLSearchParams({ code: callback.searchParams.get("code"), state: callback.searchParams.get("state") })
-          if (!submitLoginUrl(`${CALLBACK_ORIGIN}${CALLBACK_PATH}?${query}`)) {
-            return { type: "failed", error: cliLoginErrorText(login.output) }
-          }
-          if (!(await waitForLogin(signal))) {
-            return { type: "failed", error: cliLoginErrorText(login.output) }
-          }
-          return finishClientLogin(signal, home)
+          return finishClientCallback(value, {
+            expectedState: target.searchParams.get("state"),
+            child,
+            home,
+            signal,
+          })
         },
       }
     },
@@ -2527,4 +2718,5 @@ export const _internal = {
   maskedKeyMatches,
   createdKeyInfo,
   createKeyId: CREATE_KEY_ID,
+  reauthId: REAUTHORIZE_ID,
 }

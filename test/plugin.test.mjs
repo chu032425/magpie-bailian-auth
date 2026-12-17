@@ -301,15 +301,16 @@ test("passes Windows OAuth URLs as data, not shell code", () => {
   assert.deepEqual(fallback.args, ["url.dll,FileProtocolHandler", url])
 })
 
-test("container OAuth hands Magpie the URL and accepts only the matching loopback callback", async () => {
+test("container OAuth hands Magpie the URL and creates a key in one pass", async () => {
   loggedIn = false
   const { auth } = await hooks({
     listen: () => assert.fail("should not bind a container port"),
     openBrowser: () => assert.fail("should not launch a container browser"),
+    inContainer: true,
   })
   const method = auth.methods.find((entry) => entry.type === "oauth")
   assert.equal(await method.ask({}), null)
-  const flow = await method.authorize()
+  const flow = await method.authorize({})
   assert.equal(flow.method, "code")
   const entry = new URL(flow.url)
   assert.equal(entry.origin + entry.pathname, "https://account.aliyun.com/login/login.htm")
@@ -318,8 +319,10 @@ test("container OAuth hands Magpie the URL and accepts only the matching loopbac
   assert.equal((await flow.callback(callback + "wrong")).type, "failed")
   loggedIn = true
   const result = await flow.callback(callback + "state")
-  assert.match(result.error, /选择 API Key/)
-  assert.equal((await auth.methods[0].ask({})).key, "keyId")
+  assert.equal(result.type, "success")
+  assert.equal(result.key, FULL_KEY_2)
+  assert.equal(result.metadata.keyId, "900003")
+  assert.equal(await method.ask({}), null)
 })
 
 test("client OAuth returns unclassified CLI diagnostics verbatim", async () => {
@@ -354,9 +357,15 @@ test("preserves the complete CLI error, hint, line endings and exit code", async
   assert.equal(result.error, diagnostic)
 })
 
-test("client OAuth starts a fresh session instead of reusing a signed-in CLI", async () => {
+test("client OAuth starts a fresh session, creates a key, and never imports an existing one", async () => {
   const key = FULL_KEY + "-long-enough"
-  cliHandlers.set("console call", () => gateway({ items: [keyRow({ key })] }))
+  let fetched = false
+  const original = cliHandlers.get("console call")
+  cliHandlers.set("console call", (args) => {
+    const api = args[args.indexOf("--api") + 1]
+    if (api === API.keys) return gateway({ total: 1, items: [keyRow({ key })] })
+    return original(args)
+  })
   const homes = []
   const { auth } = await hooks({
     bailianHome: "/legacy/bailian",
@@ -365,19 +374,91 @@ test("client OAuth starts a fresh session instead of reusing a signed-in CLI", a
       return fakeSpawn([])(file, args)
     },
     fetch: async (_url, init) => {
-      assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${key}`)
+      fetched = true
       return json({ data: [] })
     },
   })
   const flow = await auth.methods.find((entry) => entry.type === "oauth").authorize()
-  assert.equal(flow.method, "code")
+  assert.equal(flow.method, "auto")
   assert.match(flow.url, /signin\.aliyun/)
   assert.equal(homes.length, 1)
   assert.notEqual(homes[0], "/legacy/bailian")
   assert.match(homes[0], /bailian-accounts/)
-  const result = await flow.callback("http://127.0.0.1:12345/oauth/callback?code=sample&state=state")
-  assert.equal(result.key, key)
-  assert.match(result.metadata.cliHome, /bailian-accounts/)
+  const result = await flow.callback()
+  assert.equal(result.type, "success")
+  assert.equal(result.key, FULL_KEY_2)
+  assert.equal(result.metadata.keyId, "900003")
+  assert.equal(fetched, true)
+  assert.equal(homes.length, 1)
+  assert.equal(await auth.methods[1].ask({}), null)
+})
+
+test("client OAuth creates a key without an extra prompt or retry", async () => {
+  const { auth, prompts } = await hooks()
+  const oauth = auth.methods.find((entry) => entry.type === "oauth")
+  assert.equal(oauth.prompts, undefined)
+  assert.equal(await oauth.ask({}), null)
+  const flow = await oauth.authorize({})
+  assert.equal(flow.method, "auto")
+  const spawned = prompts.length
+  const completed = await flow.callback()
+  assert.equal(completed.type, "success")
+  assert.equal(completed.key, FULL_KEY_2)
+  assert.equal(completed.metadata.keyId, "900003")
+  assert.equal(prompts.length, spawned)
+})
+
+test("client OAuth retry finishes key creation without another authorization", async () => {
+  const { auth, prompts } = await hooks({
+    fetch: async () => json({ data: [] }),
+  })
+  const oauth = auth.methods.find((entry) => entry.type === "oauth")
+  const flow = await oauth.authorize()
+  const spawned = prompts.length
+  const original = cliHandlers.get("console call")
+  let failedOnce = false
+  cliHandlers.set("console call", (args) => {
+    const api = args[args.indexOf("--api") + 1]
+    if (api === API.create && !failedOnce) {
+      failedOnce = true
+      throw new Error("temporary create failure")
+    }
+    return original(args)
+  })
+
+  const first = await flow.callback("http://127.0.0.1:12345/oauth/callback?code=sample&state=state")
+  assert.equal(first.type, "failed")
+  assert.match(first.error, /temporary create failure/)
+
+  const retry = await oauth.authorize({})
+  assert.equal(retry.method, "auto")
+  assert.equal(retry.url, "")
+  const completed = await retry.callback()
+  assert.equal(completed.type, "success")
+  assert.equal(completed.key, FULL_KEY_2)
+  assert.equal(prompts.length, spawned)
+})
+
+test("the API-key method can reauthorize another account and return to its key list", async () => {
+  loggedIn = false
+  const homes = []
+  const { auth, prompts } = await hooks({
+    spawn(file, args, options) {
+      homes.push(options?.env?.BAILIAN_CONFIG_DIR || "")
+      return fakeSpawn([])(file, args)
+    },
+  })
+  const method = auth.methods[0]
+  const first = await method.ask({ keyId: _internal.reauthId })
+  assert.equal(first.key, "oauthReady")
+  assert.equal(homes.length, 1)
+  assert.match(homes[0], /bailian-accounts/)
+  const spawned = prompts.length
+  loggedIn = true
+  const selection = await method.ask({ keyId: _internal.reauthId, oauthReady: "done" })
+  assert.equal(selection.key, "keyId")
+  assert.ok(selection.options.some((option) => option.value === "900001"))
+  assert.equal(prompts.length, spawned)
 })
 
 test("still opens the browser when the callback port is taken", async () => {
@@ -448,8 +529,9 @@ test("lists keys through the CLI console call and selects one", async () => {
   const prompt = await auth.methods[0].ask({})
   assert.equal(prompt.type, "select")
   assert.equal(prompt.options[0].value, "900001")
-  assert.equal(prompt.options.length, 3)
-  assert.equal(prompt.options.at(-1).value, _internal.createKeyId)
+  assert.equal(prompt.options.length, 4)
+  assert.equal(prompt.options.at(-2).value, _internal.createKeyId)
+  assert.equal(prompt.options.at(-1).value, _internal.reauthId)
   assert.ok(calls.some((args) => args.includes("--api") && args.includes(API.keys)))
   assert.ok(calls.some((args) => args.includes(JSON.stringify({ reqDTO: { pageNo: 2, pageSize: 100 } }))))
 })
@@ -464,8 +546,9 @@ test("offers to create the first API key when none exist", async () => {
   const { auth } = await hooks()
   const prompt = await auth.methods[0].ask({})
   assert.equal(prompt.type, "select")
-  assert.equal(prompt.options.length, 1)
+  assert.equal(prompt.options.length, 2)
   assert.equal(prompt.options[0].value, _internal.createKeyId)
+  assert.equal(prompt.options[1].value, _internal.reauthId)
   assert.match(prompt.message, /创建一个新 Key/)
 })
 
@@ -1027,7 +1110,7 @@ test("OAuth startup skips the old session probe and starts a fresh login", async
     return { code: 0, stdout: JSON.stringify({ authenticated: true, methods: { console: true } }) }
   } })
   const flow = await auth.methods.find((entry) => entry.type === "oauth").authorize()
-  assert.equal(flow.method, "code")
+  assert.equal(flow.method, "auto")
   assert.ok(!seen.some((args) => args.slice(0, 2).join(" ") === "auth status"))
 })
 
@@ -1038,7 +1121,7 @@ test("client OAuth retry replaces the old CLI session", async () => {
   const first = await method.authorize()
   const second = await method.authorize()
   assert.equal(prompts.length, 2)
-  assert.equal(second.method, "code")
+  assert.equal(second.method, "auto")
   const stale = await first.callback("http://127.0.0.1:12345/oauth/callback?code=sample&state=state")
   assert.equal(stale.type, "failed")
   assert.match(stale.error, /登录进程已结束/)
